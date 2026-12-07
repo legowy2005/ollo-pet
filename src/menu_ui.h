@@ -11,3 +11,9 @@ void menu_ui_init();
 
 // Rebuild the main menu after g_cfg changed.
 void menu_ui_reload();
+
+// App catalog (every app the firmware knows about). Used by ble_sync.
+int menu_ui_app_count();
+const char *menu_ui_app_id(int i);
+const char *menu_ui_app_name(int i);
+bool menu_ui_app_is_folder(int i);

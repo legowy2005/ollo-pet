@@ -4,6 +4,7 @@
 #include "recorder_ui.h"
 #include "menu_ui.h"
 #include "app_config.h"
+#include "ble_sync.h"
 
 // ---------- Display (ST7789 172x320) ----------
 class LGFX : public lgfx::LGFX_Device {
@@ -169,10 +170,12 @@ void setup() {
 
     config_load();
     menu_ui_init();   // boot into the main menu
+    ble_sync_init();  // let the editor app connect over Bluetooth
 }
 
 void loop() {
     poll_serial();
+    ble_sync_poll();
     lv_timer_handler();
     delay(5);
 }

@@ -12,13 +12,20 @@ bool ui_raw_keys = true;
 #define ACCENT lv_color_hex(0x00C8FF)
 
 // ---------- known apps (id used in config -> name shown on screen) ----------
-struct AppInfo { const char *id; const char *name; };
+struct AppInfo { const char *id; const char *name; bool folder; };
 static const AppInfo kApps[] = {
-    {"games", "Games"}, {"hacking", "Hacking tools"}, {"todo", "TO-DO"},
-    {"settings", "Settings"}, {"recorder", "Recorder"},
-    {"clicker", "Clicker"}, {"rocket", "Rocket"}, {"pong", "Pong"},
-    {"spoofer", "spoofer"}, {"wall_sensor", "wall sensor"}, {"laser_mic", "laser mic"},
+    {"games", "Games", true}, {"hacking", "Hacking tools", true}, {"todo", "TO-DO", false},
+    {"settings", "Settings", false}, {"recorder", "Recorder", false},
+    {"clicker", "Clicker", false}, {"rocket", "Rocket", false}, {"pong", "Pong", false},
+    {"spoofer", "spoofer", false}, {"wall_sensor", "wall sensor", false}, {"laser_mic", "laser mic", false},
 };
+static const int kAppCount = sizeof(kApps) / sizeof(kApps[0]);
+
+// catalog accessors, used by the BLE sync so the editor never needs its own copy of this list
+int menu_ui_app_count() { return kAppCount; }
+const char *menu_ui_app_id(int i) { return kApps[i].id; }
+const char *menu_ui_app_name(int i) { return kApps[i].name; }
+bool menu_ui_app_is_folder(int i) { return kApps[i].folder; }
 
 static const char *app_name(const char *id) {
     for (const AppInfo &a : kApps)
