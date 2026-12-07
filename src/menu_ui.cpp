@@ -1,25 +1,65 @@
 #include "menu_ui.h"
 #include "recorder_ui.h"
+#include "settings_ui.h"
+#include "rtc_soft.h"
 #include <stdio.h>
+#include <math.h>
 
-bool ui_menu_mode = true;
+bool ui_raw_keys = true;
 
-static lv_obj_t *menu_scr = nullptr;
-static lv_obj_t *roller = nullptr;
+#define ACCENT lv_color_hex(0x00C8FF)
 
-static const lv_color_t ACCENT = LV_COLOR_MAKE(0x00, 0xC8, 0xFF);
+// ---------- main menu (fan-style list) ----------
+static const char *kMenu[] = {"Games", "Hacking tools", "TO-DO", "Settings", "Recorder"};
+static const int N_MENU = 5;
+static const int ROW_H = 32;          // vertical gap between items
+static const int CY = 88;             // vertical centre of the list
+static const int RIGHT_X = 300;       // right end of the text
+static const int LBL_W = 180, LBL_H = 26;
+static const float FOCAL = 200.0f;    // text fans toward a point this far to the right
 
-// Add or remove apps here. More than 3 shows the arrow and scrolls.
+// Add or remove apps here. More than 3 makes extra pages (arrows show).
 static const char *kGames[] = {"Clicker", "Rocket", "Pong"};
 static const char *kHack[]  = {"spoofer", "wall sensor", "laser mic"};
 
-// ---------- navigation ----------
-static void show_menu() {
-    ui_menu_mode = true;
+static lv_obj_t *menu_scr = nullptr;
+static lv_obj_t *item_lbl[N_MENU];
+static lv_obj_t *clock_lbl = nullptr;
+static int32_t pos_x100 = 0;          // animated wheel position (item index x100)
+static int sel_idx = 0;
+static int last_clock = -1;
+
+// ---------- helpers ----------
+static lv_obj_t *new_screen() {
+    lv_obj_t *s = lv_obj_create(nullptr);
+    lv_obj_set_style_bg_color(s, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(s, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(s, LV_OBJ_FLAG_SCROLL_WITH_ARROW);
+    return s;
+}
+
+// the screen itself receives the keys
+static void focus_screen(lv_obj_t *s) {
     lv_group_t *g = lv_group_get_default();
     lv_group_remove_all_objs(g);
-    lv_group_add_obj(g, roller);
-    lv_group_focus_obj(roller);
+    lv_group_add_obj(g, s);
+    lv_group_focus_obj(s);
+}
+
+static void clock_tick(lv_timer_t *) {
+    int h = rtc_hour(), m = rtc_minute();
+    int v = h * 60 + m;
+    if (v == last_clock) return;
+    last_clock = v;
+    lv_label_set_text_fmt(clock_lbl, "%02d:%02d", h, m);
+}
+
+static void show_menu() {
+    ui_raw_keys = true;
+    focus_screen(menu_scr);
+    last_clock = -1;
+    clock_tick(nullptr);
     lv_screen_load(menu_scr);
 }
 
@@ -29,41 +69,68 @@ static void go_back() {
     lv_obj_delete_async(old);   // free the app screen we just left
 }
 
-static void back_ev(lv_event_t *) { go_back(); }
-
-// ---------- app grid screen (Games, Hacking tools) ----------
-static void item_ev(lv_event_t *e) {
-    printf("open %s\n", (const char *)lv_event_get_user_data(e));
-}
-
-static void row_scroll_ev(lv_event_t *e) {
-    lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
-    lv_obj_t *arrow = (lv_obj_t *)lv_event_get_user_data(e);
-    if (lv_obj_get_scroll_right(row) > 0) lv_obj_remove_flag(arrow, LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_add_flag(arrow, LV_OBJ_FLAG_HIDDEN);
-}
-
 static lv_obj_t *make_back(lv_obj_t *scr) {
     lv_obj_t *back = lv_button_create(scr);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, 0);
     lv_obj_set_style_shadow_width(back, 0, 0);
-    lv_obj_set_style_outline_width(back, 2, LV_STATE_FOCUSED);
-    lv_obj_set_style_outline_color(back, ACCENT, LV_STATE_FOCUSED);
+    lv_obj_set_style_outline_color(back, ACCENT, 0);
+    lv_obj_set_style_outline_width(back, 0, 0);
     lv_obj_align(back, LV_ALIGN_TOP_RIGHT, -4, 2);
     lv_obj_t *l = lv_label_create(back);
     lv_label_set_text(l, "Back");
     lv_obj_set_style_text_color(l, lv_color_white(), 0);
-    lv_obj_add_event_cb(back, back_ev, LV_EVENT_CLICKED, nullptr);
     return back;
 }
 
-static void open_grid(const char *title, const char **names, int n) {
-    ui_menu_mode = false;
+// ---------- app grid (Games, Hacking tools) ----------
+#define GRID_MAX 12
+static const int PER_PAGE = 3;
 
-    lv_obj_t *scr = lv_obj_create(nullptr);
-    lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
-    lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+static const char **g_names;
+static int g_n, g_sel, g_last, g_page;     // g_sel = -1 means Back is selected
+static lv_obj_t *g_back, *g_cell[GRID_MAX], *g_btn[GRID_MAX], *g_arrow_r, *g_arrow_l;
+
+static void grid_refresh() {
+    g_page = (g_sel >= 0 ? g_sel : g_last) / PER_PAGE;
+    for (int i = 0; i < g_n; i++) {
+        if ((i / PER_PAGE) == g_page) lv_obj_remove_flag(g_cell[i], LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(g_cell[i], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_outline_width(g_btn[i], i == g_sel ? 3 : 0, 0);
+    }
+    lv_obj_set_style_outline_width(g_back, g_sel < 0 ? 2 : 0, 0);
+
+    if ((g_page + 1) * PER_PAGE < g_n) lv_obj_remove_flag(g_arrow_r, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(g_arrow_r, LV_OBJ_FLAG_HIDDEN);
+    if (g_page > 0) lv_obj_remove_flag(g_arrow_l, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(g_arrow_l, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void grid_key_ev(lv_event_t *e) {
+    uint32_t k = lv_event_get_key(e);
+    if (k == LV_KEY_UP) {
+        if (g_sel >= 0) { g_last = g_sel; g_sel = -1; }       // jump to Back
+    } else if (k == LV_KEY_DOWN) {
+        if (g_sel < 0) g_sel = g_last;                        // back to the apps
+    } else if (k == LV_KEY_LEFT) {
+        if (g_sel > 0) g_sel--;
+    } else if (k == LV_KEY_RIGHT) {
+        if (g_sel >= 0 && g_sel < g_n - 1) g_sel++;
+    } else if (k == LV_KEY_ENTER) {
+        if (g_sel < 0) { go_back(); return; }
+        printf("open %s\n", g_names[g_sel]);
+        return;
+    }
+    grid_refresh();
+}
+
+static void open_grid(const char *title, const char **names, int n) {
+    ui_raw_keys = true;
+    g_names = names;
+    g_n = n > GRID_MAX ? GRID_MAX : n;
+    g_sel = 0;
+    g_last = 0;
+
+    lv_obj_t *scr = new_screen();
 
     lv_obj_t *t = lv_label_create(scr);
     lv_label_set_text(t, title);
@@ -71,123 +138,156 @@ static void open_grid(const char *title, const char **names, int n) {
     lv_obj_set_style_text_color(t, lv_color_white(), 0);
     lv_obj_align(t, LV_ALIGN_TOP_LEFT, 12, 8);
 
-    lv_obj_t *back = make_back(scr);
+    g_back = make_back(scr);
 
-    // scrolling row of apps
-    lv_obj_t *row = lv_obj_create(scr);
-    lv_obj_set_size(row, 320, 100);
-    lv_obj_align(row, LV_ALIGN_TOP_LEFT, 0, 38);
-    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(row, 0, 0);
-    lv_obj_set_style_pad_all(row, 0, 0);
-    lv_obj_set_style_pad_left(row, 12, 0);
-    lv_obj_set_style_pad_right(row, 12, 0);
-    lv_obj_set_style_pad_column(row, 12, 0);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_scroll_snap_x(row, LV_SCROLL_SNAP_START);
-    lv_obj_set_scrollbar_mode(row, LV_SCROLLBAR_MODE_OFF);
-
-    lv_group_t *g = lv_group_get_default();
-    lv_group_remove_all_objs(g);
-    lv_group_add_obj(g, back);
-
-    lv_obj_t *first = nullptr;
-    for (int i = 0; i < n; i++) {
-        lv_obj_t *cell = lv_obj_create(row);
+    // apps sit in 3 fixed slots; only the highlight moves
+    for (int i = 0; i < g_n; i++) {
+        lv_obj_t *cell = lv_obj_create(scr);
         lv_obj_set_size(cell, 88, 96);
+        lv_obj_set_pos(cell, 16 + (i % PER_PAGE) * 100, 40);
         lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(cell, 0, 0);
         lv_obj_set_style_pad_all(cell, 0, 0);
         lv_obj_remove_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_flex_flow(cell, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_flex_align(cell, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_row(cell, 6, 0);
 
         lv_obj_t *b = lv_button_create(cell);
         lv_obj_set_size(b, 68, 68);
+        lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 2);
         lv_obj_set_style_radius(b, 10, 0);
         lv_obj_set_style_bg_color(b, lv_color_hex(0xCBD2DB), 0);
         lv_obj_set_style_shadow_width(b, 0, 0);
-        lv_obj_set_style_outline_width(b, 3, LV_STATE_FOCUSED);
-        lv_obj_set_style_outline_color(b, ACCENT, LV_STATE_FOCUSED);
-        lv_obj_set_style_outline_pad(b, 2, LV_STATE_FOCUSED);
-        lv_obj_add_event_cb(b, item_ev, LV_EVENT_CLICKED, (void *)names[i]);
+        lv_obj_set_style_outline_color(b, ACCENT, 0);
+        lv_obj_set_style_outline_pad(b, 2, 0);
+        lv_obj_set_style_outline_width(b, 0, 0);
 
         lv_obj_t *l = lv_label_create(cell);
         lv_label_set_text(l, names[i]);
         lv_obj_set_style_text_color(l, lv_color_white(), 0);
+        lv_obj_align(l, LV_ALIGN_BOTTOM_MID, 0, 0);
 
-        lv_group_add_obj(g, b);
-        if (!first) first = b;
+        g_cell[i] = cell;
+        g_btn[i] = b;
     }
 
-    // arrow = more apps to the right
-    lv_obj_t *arrow = lv_label_create(scr);
-    lv_label_set_text(arrow, LV_SYMBOL_RIGHT);
-    lv_obj_set_style_text_font(arrow, &lv_font_montserrat_20, 0);
-    lv_obj_set_style_text_color(arrow, lv_color_white(), 0);
-    lv_obj_align(arrow, LV_ALIGN_BOTTOM_RIGHT, -14, -6);
-    if (n <= 3) lv_obj_add_flag(arrow, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_event_cb(row, row_scroll_ev, LV_EVENT_SCROLL, arrow);
+    // arrows = more apps on another page
+    g_arrow_r = lv_label_create(scr);
+    lv_label_set_text(g_arrow_r, LV_SYMBOL_RIGHT);
+    lv_obj_set_style_text_font(g_arrow_r, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(g_arrow_r, lv_color_white(), 0);
+    lv_obj_align(g_arrow_r, LV_ALIGN_BOTTOM_RIGHT, -14, -6);
 
-    lv_group_focus_obj(first);
+    g_arrow_l = lv_label_create(scr);
+    lv_label_set_text(g_arrow_l, LV_SYMBOL_LEFT);
+    lv_obj_set_style_text_font(g_arrow_l, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(g_arrow_l, lv_color_white(), 0);
+    lv_obj_align(g_arrow_l, LV_ALIGN_BOTTOM_LEFT, 14, -6);
+
+    grid_refresh();
+    lv_obj_add_event_cb(scr, grid_key_ev, LV_EVENT_KEY, nullptr);
+    focus_screen(scr);
     lv_screen_load(scr);
 }
 
 static void open_recorder() {
-    ui_menu_mode = false;
+    ui_raw_keys = false;                       // recorder moves focus with PREV/NEXT
     lv_screen_load(recorder_ui_create(go_back));
 }
 
-// ---------- main menu ----------
-static void roller_ev(lv_event_t *) {
-    switch (lv_roller_get_selected(roller)) {
+static void open_settings() {
+    ui_raw_keys = true;
+    lv_screen_load(settings_ui_create(go_back));
+}
+
+// ---------- fan menu layout + animation ----------
+static void layout() {
+    for (int i = 0; i < N_MENU; i++) {
+        float k = (i * 100 - pos_x100) / 100.0f;   // distance from the selected item
+        float ak = fabsf(k);
+        float dy = k * ROW_H;
+
+        lv_obj_set_pos(item_lbl[i], RIGHT_X - LBL_W, CY + (int)dy - LBL_H / 2);
+
+        // each line points toward a focal point on the right (top tilts down, bottom tilts up)
+        int32_t ang = (int32_t)(atanf(-dy / FOCAL) * 1800.0f / 3.14159265f);
+        lv_obj_set_style_transform_rotation(item_lbl[i], ang, 0);
+
+        float m = 1.0f - ak;
+        if (m < 0) m = 0;
+        lv_obj_set_style_text_color(item_lbl[i],
+            lv_color_mix(lv_color_white(), lv_color_hex(0x8A8A8A), (uint8_t)(m * 255)), 0);
+
+        float o = 255.0f - ak * 55.0f;
+        if (o < 0) o = 0;
+        lv_obj_set_style_text_opa(item_lbl[i], (lv_opa_t)o, 0);
+    }
+}
+
+static void anim_exec(void *, int32_t v) {
+    pos_x100 = v;
+    layout();
+}
+
+static void select_index(int idx) {
+    if (idx < 0) idx = 0;
+    if (idx > N_MENU - 1) idx = N_MENU - 1;
+    if (idx == sel_idx) return;
+    sel_idx = idx;
+
+    lv_anim_delete(menu_scr, anim_exec);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, menu_scr);
+    lv_anim_set_exec_cb(&a, anim_exec);
+    lv_anim_set_values(&a, pos_x100, idx * 100);
+    lv_anim_set_duration(&a, 160);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+}
+
+static void open_selected() {
+    switch (sel_idx) {
         case 0: open_grid("Games", kGames, 3); break;
         case 1: open_grid("Hacking tools", kHack, 3); break;
         case 2: printf("TO-DO not built yet\n"); break;
-        case 3: printf("Settings not built yet\n"); break;
+        case 3: open_settings(); break;
         case 4: open_recorder(); break;
     }
 }
 
-void menu_ui_init() {
-    menu_scr = lv_obj_create(nullptr);
-    lv_obj_set_style_bg_color(menu_scr, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(menu_scr, LV_OPA_COVER, 0);
-    lv_obj_remove_flag(menu_scr, LV_OBJ_FLAG_SCROLLABLE);
+static void menu_key_ev(lv_event_t *e) {
+    uint32_t k = lv_event_get_key(e);
+    if (k == LV_KEY_UP || k == LV_KEY_LEFT) select_index(sel_idx - 1);
+    else if (k == LV_KEY_DOWN || k == LV_KEY_RIGHT) select_index(sel_idx + 1);
+    else if (k == LV_KEY_ENTER) open_selected();
+}
 
-    // clock + battery (static placeholders for now)
-    lv_obj_t *clock = lv_label_create(menu_scr);
-    lv_label_set_text(clock, "13:00");
-    lv_obj_set_style_text_color(clock, lv_color_white(), 0);
-    lv_obj_align(clock, LV_ALIGN_TOP_LEFT, 12, 10);
+void menu_ui_init() {
+    menu_scr = new_screen();
+
+    // clock + battery
+    clock_lbl = lv_label_create(menu_scr);
+    lv_obj_set_style_text_color(clock_lbl, lv_color_white(), 0);
+    lv_obj_align(clock_lbl, LV_ALIGN_TOP_LEFT, 12, 10);
 
     lv_obj_t *bat = lv_label_create(menu_scr);
     lv_label_set_text(bat, LV_SYMBOL_BATTERY_FULL);
     lv_obj_set_style_text_color(bat, lv_color_hex(0x4CD964), 0);
     lv_obj_align(bat, LV_ALIGN_TOP_LEFT, 12, 32);
 
-    // roller = the curved app list
-    roller = lv_roller_create(menu_scr);
-    lv_roller_set_options(roller, "Games\nHacking tools\nTO-DO\nSettings\nRecorder",
-                          LV_ROLLER_MODE_NORMAL);
-    lv_roller_set_visible_row_count(roller, 5);
-    lv_obj_set_width(roller, 210);
-    lv_obj_align(roller, LV_ALIGN_RIGHT_MID, -10, 0);
+    // one right-aligned, rotatable label per menu item
+    for (int i = 0; i < N_MENU; i++) {
+        lv_obj_t *l = lv_label_create(menu_scr);
+        lv_label_set_text(l, kMenu[i]);
+        lv_obj_set_size(l, LBL_W, LBL_H);
+        lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_set_style_transform_pivot_x(l, LBL_W, 0);      // rotate around the right end
+        lv_obj_set_style_transform_pivot_y(l, LBL_H / 2, 0);
+        item_lbl[i] = l;
+    }
+    layout();
 
-    lv_obj_set_style_bg_opa(roller, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(roller, 0, 0);
-    lv_obj_set_style_outline_width(roller, 0, LV_STATE_FOCUSED);
-    lv_obj_set_style_text_font(roller, &lv_font_montserrat_20, 0);
-    lv_obj_set_style_text_align(roller, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_style_text_color(roller, lv_color_hex(0x8A8A8A), 0);
-
-    lv_obj_set_style_bg_opa(roller, LV_OPA_TRANSP, LV_PART_SELECTED);
-    lv_obj_set_style_text_color(roller, lv_color_white(), LV_PART_SELECTED);
-    lv_obj_set_style_text_font(roller, &lv_font_montserrat_20, LV_PART_SELECTED);
-    lv_obj_set_style_text_align(roller, LV_TEXT_ALIGN_RIGHT, LV_PART_SELECTED);
-
-    lv_obj_add_event_cb(roller, roller_ev, LV_EVENT_CLICKED, nullptr);
-
+    lv_obj_add_event_cb(menu_scr, menu_key_ev, LV_EVENT_KEY, nullptr);
+    lv_timer_create(clock_tick, 1000, nullptr);
     show_menu();
 }

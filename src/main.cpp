@@ -82,7 +82,11 @@ static int q_head = 0, q_tail = 0;
 static bool key_down_sent = false;
 
 static void q_push(uint32_t k) {
-    if (ui_menu_mode) { if (k == LV_KEY_PREV) k = LV_KEY_UP; else if (k == LV_KEY_NEXT) k = LV_KEY_DOWN; }
+    // menu, app grids and settings read raw directions; the recorder uses focus keys
+    if (!ui_raw_keys) {
+    if (k == LV_KEY_UP || k == LV_KEY_LEFT) k = LV_KEY_PREV;
+    else if (k == LV_KEY_DOWN || k == LV_KEY_RIGHT) k = LV_KEY_NEXT;
+    } 
     int next = (q_tail + 1) % QSIZE;
     if (next != q_head) { keyq[q_tail] = k; q_tail = next; }
 }
@@ -94,13 +98,17 @@ static void poll_serial() {
         if (esc_state == 0) {
             if (c == 27) { esc_state = 1; continue; }
             if (c == ' ') q_push(LV_KEY_ENTER);
-            else if (c == 'a' || c == 'A' || c == 'w' || c == 'W') q_push(LV_KEY_PREV);
-            else if (c == 'd' || c == 'D' || c == 's' || c == 'S') q_push(LV_KEY_NEXT);
+            else if (c == 'w' || c == 'W') q_push(LV_KEY_UP);
+            else if (c == 's' || c == 'S') q_push(LV_KEY_DOWN);
+            else if (c == 'a' || c == 'A') q_push(LV_KEY_LEFT);
+            else if (c == 'd' || c == 'D') q_push(LV_KEY_RIGHT);
         } else if (esc_state == 1) {
             esc_state = (c == '[' || c == 'O') ? 2 : 0;
         } else {
-            if (c == 'A' || c == 'D') q_push(LV_KEY_PREV);
-            else if (c == 'B' || c == 'C') q_push(LV_KEY_NEXT);
+            if (c == 'A') q_push(LV_KEY_UP);
+            else if (c == 'B') q_push(LV_KEY_DOWN);
+            else if (c == 'C') q_push(LV_KEY_RIGHT);
+            else if (c == 'D') q_push(LV_KEY_LEFT);
             esc_state = 0;
         }
     }
