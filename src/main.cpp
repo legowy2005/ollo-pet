@@ -82,6 +82,7 @@ static int q_head = 0, q_tail = 0;
 static bool key_down_sent = false;
 
 static void q_push(uint32_t k) {
+    if (ui_menu_mode) { if (k == LV_KEY_PREV) k = LV_KEY_UP; else if (k == LV_KEY_NEXT) k = LV_KEY_DOWN; }
     int next = (q_tail + 1) % QSIZE;
     if (next != q_head) { keyq[q_tail] = k; q_tail = next; }
 }
@@ -146,7 +147,7 @@ void setup() {
     lv_group_set_default(g);
     lv_indev_set_group(kb, g);
 
-    lv_screen_load(recorder_ui_create([]() { Serial.println("back pressed"); }));
+    menu_ui_init();   // boot into the main menu
 }
 
 void loop() {
