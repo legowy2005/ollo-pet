@@ -1,29 +1,42 @@
 #include "menu_ui.h"
+#include "app_config.h"
 #include "recorder_ui.h"
 #include "settings_ui.h"
 #include "rtc_soft.h"
 #include <stdio.h>
+#include <string.h>
 #include <math.h>
 
 bool ui_raw_keys = true;
 
 #define ACCENT lv_color_hex(0x00C8FF)
 
+// ---------- known apps (id used in config -> name shown on screen) ----------
+struct AppInfo { const char *id; const char *name; };
+static const AppInfo kApps[] = {
+    {"games", "Games"}, {"hacking", "Hacking tools"}, {"todo", "TO-DO"},
+    {"settings", "Settings"}, {"recorder", "Recorder"},
+    {"clicker", "Clicker"}, {"rocket", "Rocket"}, {"pong", "Pong"},
+    {"spoofer", "spoofer"}, {"wall_sensor", "wall sensor"}, {"laser_mic", "laser mic"},
+};
+
+static const char *app_name(const char *id) {
+    for (const AppInfo &a : kApps)
+        if (strcmp(a.id, id) == 0) return a.name;
+    return nullptr;   // unknown id (ignored)
+}
+
 // ---------- main menu (fan-style list) ----------
-static const char *kMenu[] = {"Games", "Hacking tools", "TO-DO", "Settings", "Recorder"};
-static const int N_MENU = 5;
 static const int ROW_H = 32;          // vertical gap between items
 static const int CY = 88;             // vertical centre of the list
 static const int RIGHT_X = 300;       // right end of the text
 static const int LBL_W = 180, LBL_H = 26;
 static const float FOCAL = 200.0f;    // text fans toward a point this far to the right
 
-// Add or remove apps here. More than 3 makes extra pages (arrows show).
-static const char *kGames[] = {"Clicker", "Rocket", "Pong"};
-static const char *kHack[]  = {"spoofer", "wall sensor", "laser mic"};
-
 static lv_obj_t *menu_scr = nullptr;
-static lv_obj_t *item_lbl[N_MENU];
+static int n_menu = 0;
+static char menu_id[CFG_MAX_ITEMS][16];
+static lv_obj_t *item_lbl[CFG_MAX_ITEMS];
 static lv_obj_t *clock_lbl = nullptr;
 static int32_t pos_x100 = 0;          // animated wheel position (item index x100)
 static int sel_idx = 0;
@@ -83,10 +96,10 @@ static lv_obj_t *make_back(lv_obj_t *scr) {
 }
 
 // ---------- app grid (Games, Hacking tools) ----------
-#define GRID_MAX 12
+#define GRID_MAX CFG_MAX_ITEMS
 static const int PER_PAGE = 3;
 
-static const char **g_names;
+static const char *g_names[GRID_MAX];
 static int g_n, g_sel, g_last, g_page;     // g_sel = -1 means Back is selected
 static lv_obj_t *g_back, *g_cell[GRID_MAX], *g_btn[GRID_MAX], *g_arrow_r, *g_arrow_l;
 
@@ -110,7 +123,7 @@ static void grid_key_ev(lv_event_t *e) {
     if (k == LV_KEY_UP) {
         if (g_sel >= 0) { g_last = g_sel; g_sel = -1; }       // jump to Back
     } else if (k == LV_KEY_DOWN) {
-        if (g_sel < 0) g_sel = g_last;                        // back to the apps
+        if (g_sel < 0 && g_n > 0) g_sel = g_last;             // back to the apps
     } else if (k == LV_KEY_LEFT) {
         if (g_sel > 0) g_sel--;
     } else if (k == LV_KEY_RIGHT) {
@@ -123,11 +136,14 @@ static void grid_key_ev(lv_event_t *e) {
     grid_refresh();
 }
 
-static void open_grid(const char *title, const char **names, int n) {
+static void open_grid(const char *title, const IdList &list) {
     ui_raw_keys = true;
-    g_names = names;
-    g_n = n > GRID_MAX ? GRID_MAX : n;
-    g_sel = 0;
+    g_n = 0;
+    for (int i = 0; i < list.n && g_n < GRID_MAX; i++) {
+        const char *nm = app_name(list.id[i]);
+        if (nm) g_names[g_n++] = nm;
+    }
+    g_sel = g_n > 0 ? 0 : -1;
     g_last = 0;
 
     lv_obj_t *scr = new_screen();
@@ -161,7 +177,7 @@ static void open_grid(const char *title, const char **names, int n) {
         lv_obj_set_style_outline_width(b, 0, 0);
 
         lv_obj_t *l = lv_label_create(cell);
-        lv_label_set_text(l, names[i]);
+        lv_label_set_text(l, g_names[i]);
         lv_obj_set_style_text_color(l, lv_color_white(), 0);
         lv_obj_align(l, LV_ALIGN_BOTTOM_MID, 0, 0);
 
@@ -198,9 +214,17 @@ static void open_settings() {
     lv_screen_load(settings_ui_create(go_back));
 }
 
+static void open_by_id(const char *id) {
+    if (!strcmp(id, "games")) open_grid("Games", g_cfg.games);
+    else if (!strcmp(id, "hacking")) open_grid("Hacking tools", g_cfg.hacking);
+    else if (!strcmp(id, "settings")) open_settings();
+    else if (!strcmp(id, "recorder")) open_recorder();
+    else printf("%s not built yet\n", id);
+}
+
 // ---------- fan menu layout + animation ----------
 static void layout() {
-    for (int i = 0; i < N_MENU; i++) {
+    for (int i = 0; i < n_menu; i++) {
         float k = (i * 100 - pos_x100) / 100.0f;   // distance from the selected item
         float ak = fabsf(k);
         float dy = k * ROW_H;
@@ -229,7 +253,7 @@ static void anim_exec(void *, int32_t v) {
 
 static void select_index(int idx) {
     if (idx < 0) idx = 0;
-    if (idx > N_MENU - 1) idx = N_MENU - 1;
+    if (idx > n_menu - 1) idx = n_menu - 1;
     if (idx == sel_idx) return;
     sel_idx = idx;
 
@@ -244,21 +268,46 @@ static void select_index(int idx) {
     lv_anim_start(&a);
 }
 
-static void open_selected() {
-    switch (sel_idx) {
-        case 0: open_grid("Games", kGames, 3); break;
-        case 1: open_grid("Hacking tools", kHack, 3); break;
-        case 2: printf("TO-DO not built yet\n"); break;
-        case 3: open_settings(); break;
-        case 4: open_recorder(); break;
-    }
-}
-
 static void menu_key_ev(lv_event_t *e) {
     uint32_t k = lv_event_get_key(e);
     if (k == LV_KEY_UP || k == LV_KEY_LEFT) select_index(sel_idx - 1);
     else if (k == LV_KEY_DOWN || k == LV_KEY_RIGHT) select_index(sel_idx + 1);
-    else if (k == LV_KEY_ENTER) open_selected();
+    else if (k == LV_KEY_ENTER) open_by_id(menu_id[sel_idx]);
+}
+
+// ---------- build the menu from g_cfg ----------
+static void add_item(const char *id, const char *name) {
+    if (n_menu >= CFG_MAX_ITEMS) return;
+    strlcpy(menu_id[n_menu], id, sizeof(menu_id[0]));
+
+    lv_obj_t *l = lv_label_create(menu_scr);
+    lv_label_set_text(l, name);
+    lv_obj_set_size(l, LBL_W, LBL_H);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_transform_pivot_x(l, LBL_W, 0);      // rotate around the right end
+    lv_obj_set_style_transform_pivot_y(l, LBL_H / 2, 0);
+    item_lbl[n_menu++] = l;
+}
+
+static void menu_build() {
+    lv_anim_delete(menu_scr, anim_exec);
+    for (int i = 0; i < n_menu; i++) lv_obj_delete(item_lbl[i]);
+    n_menu = 0;
+
+    for (int i = 0; i < g_cfg.menu.n; i++) {
+        const char *nm = app_name(g_cfg.menu.id[i]);
+        if (nm) add_item(g_cfg.menu.id[i], nm);           // unknown ids are skipped
+    }
+    if (n_menu == 0) add_item("settings", "Settings");    // never leave the menu empty
+
+    sel_idx = 0;
+    pos_x100 = 0;
+    layout();
+}
+
+void menu_ui_reload() {
+    if (menu_scr) menu_build();
 }
 
 void menu_ui_init() {
@@ -274,18 +323,7 @@ void menu_ui_init() {
     lv_obj_set_style_text_color(bat, lv_color_hex(0x4CD964), 0);
     lv_obj_align(bat, LV_ALIGN_TOP_LEFT, 12, 32);
 
-    // one right-aligned, rotatable label per menu item
-    for (int i = 0; i < N_MENU; i++) {
-        lv_obj_t *l = lv_label_create(menu_scr);
-        lv_label_set_text(l, kMenu[i]);
-        lv_obj_set_size(l, LBL_W, LBL_H);
-        lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
-        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_RIGHT, 0);
-        lv_obj_set_style_transform_pivot_x(l, LBL_W, 0);      // rotate around the right end
-        lv_obj_set_style_transform_pivot_y(l, LBL_H / 2, 0);
-        item_lbl[i] = l;
-    }
-    layout();
+    menu_build();
 
     lv_obj_add_event_cb(menu_scr, menu_key_ev, LV_EVENT_KEY, nullptr);
     lv_timer_create(clock_tick, 1000, nullptr);

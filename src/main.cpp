@@ -3,6 +3,7 @@
 #include <lvgl.h>
 #include "recorder_ui.h"
 #include "menu_ui.h"
+#include "app_config.h"
 
 // ---------- Display (ST7789 172x320) ----------
 class LGFX : public lgfx::LGFX_Device {
@@ -93,9 +94,20 @@ static void q_push(uint32_t k) {
 
 static void poll_serial() {
     static int esc_state = 0;
+    static String json_buf;
+    static bool json_mode = false;
     while (Serial.available()) {
         char c = Serial.read();
+        if (json_mode) {
+            if (c == '\n' || c == '\r') {
+                json_mode = false;
+                if (config_apply_json(json_buf.c_str())) { menu_ui_reload(); Serial.println("config saved"); }
+                else Serial.println("config error");
+            } else json_buf += c;
+            continue;
+        }
         if (esc_state == 0) {
+            if (c == '{') { json_mode = true; json_buf = "{"; continue; }
             if (c == 27) { esc_state = 1; continue; }
             if (c == ' ') q_push(LV_KEY_ENTER);
             else if (c == 'w' || c == 'W') q_push(LV_KEY_UP);
@@ -155,6 +167,7 @@ void setup() {
     lv_group_set_default(g);
     lv_indev_set_group(kb, g);
 
+    config_load();
     menu_ui_init();   // boot into the main menu
 }
 
