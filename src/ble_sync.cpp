@@ -1,6 +1,7 @@
 #include "ble_sync.h"
 #include "app_config.h"
 #include "menu_ui.h"
+#include "rtc_soft.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <NimBLEDevice.h>
@@ -48,7 +49,7 @@ class RxCb : public NimBLECharacteristicCallbacks {
                     have_line = true;
                 }
                 rx_buf = "";
-            } else if (rx_buf.length() < 1024) {
+            } else if (rx_buf.length() < 6000) {
                 rx_buf += ch;
             } else {
                 rx_buf = "";   // runaway line, drop it
@@ -72,14 +73,8 @@ static void send_line(const String &s) {
 static void send_state() {
     JsonDocument doc;
     doc["ok"] = true;
-    JsonArray menu = doc["menu"].to<JsonArray>();
-    for (int i = 0; i < g_cfg.menu.n; i++) menu.add(g_cfg.menu.id[i]);
-    JsonObject f = doc["folders"].to<JsonObject>();
-    JsonArray games = f["games"].to<JsonArray>();
-    for (int i = 0; i < g_cfg.games.n; i++) games.add(g_cfg.games.id[i]);
-    JsonArray hacking = f["hacking"].to<JsonArray>();
-    for (int i = 0; i < g_cfg.hacking.n; i++) hacking.add(g_cfg.hacking.id[i]);
-    JsonArray apps = doc["apps"].to<JsonArray>();
+    config_to_doc(doc);   // menu, folders, names, custom apps, theme
+    JsonArray apps = doc["apps"].to<JsonArray>();   // built-in apps the firmware knows
     for (int i = 0; i < menu_ui_app_count(); i++) {
         JsonObject a = apps.add<JsonObject>();
         a["id"] = menu_ui_app_id(i);
@@ -124,6 +119,9 @@ void ble_sync_poll() {
 
     if (line == "GET") {
         send_state();
+    } else if (line.startsWith("TIME ")) {
+        rtc_set_epoch(strtoul(line.c_str() + 5, nullptr, 10));   // local time, seconds since 1970
+        send_line("{\"ok\":true}");
     } else if (line.startsWith("{")) {
         if (config_apply_json(line.c_str())) {
             menu_ui_reload();
