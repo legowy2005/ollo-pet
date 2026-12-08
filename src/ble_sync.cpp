@@ -5,6 +5,7 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <NimBLEDevice.h>
+#include <Preferences.h>
 #include <mutex>
 
 // Same UUIDs as the Nordic UART service, so nRF Connect / any BLE terminal app can test it too.
@@ -15,6 +16,7 @@
 static NimBLECharacteristic *tx = nullptr;
 static volatile bool connected = false;
 static volatile uint16_t chunk = 20;     // notify payload size = MTU - 3
+static bool ble_on = false;              // is the radio running right now?
 
 // BLE callbacks run on the NimBLE task. They only fill this buffer; ble_sync_poll() does the real work.
 static std::mutex mtx;
@@ -86,8 +88,24 @@ static void send_state() {
     send_line(out);
 }
 
-void ble_sync_init() {
+static bool load_pref() {
+    Preferences p;
+    p.begin("ollo", false);
+    bool v = p.getBool("ble", true);   // default: on
+    p.end();
+    return v;
+}
+
+static void save_pref(bool v) {
+    Preferences p;
+    p.begin("ollo", false);
+    p.putBool("ble", v);
+    p.end();
+}
+
+static void ble_start() {
     NimBLEDevice::init("OllO-Pet");
+    NimBLEDevice::setPower(0);        // 0 dBm is plenty for a desk and runs cooler than the default
     NimBLEDevice::setMTU(185);
 
     NimBLEServer *server = NimBLEDevice::createServer();
@@ -103,11 +121,45 @@ void ble_sync_init() {
     adv->setName("OllO-Pet");
     adv->addServiceUUID(SVC_UUID);
     adv->enableScanResponse(true);
+    adv->setMinInterval(320);         // advertise every 200-400 ms instead of the fast default
+    adv->setMaxInterval(640);
     adv->start();
+    ble_on = true;
     Serial.println("ble: advertising as OllO-Pet");
 }
 
+static void ble_stop() {
+    NimBLEDevice::deinit(true);       // shuts the radio down completely
+    tx = nullptr;
+    connected = false;
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        rx_buf = "";
+        pending = "";
+        have_line = false;
+    }
+    ble_on = false;
+    Serial.println("ble: off");
+}
+
+void ble_sync_init() {
+    if (load_pref()) ble_start();
+    else Serial.println("ble: off (switched off in Settings)");
+}
+
+bool ble_sync_enabled() {
+    return ble_on;
+}
+
+void ble_sync_set_enabled(bool on) {
+    if (on == ble_on) return;
+    save_pref(on);
+    if (on) ble_start();
+    else ble_stop();
+}
+
 void ble_sync_poll() {
+    if (!ble_on) return;
     String line;
     {
         std::lock_guard<std::mutex> lock(mtx);

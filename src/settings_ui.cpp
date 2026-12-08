@@ -3,6 +3,7 @@
 #include "theme.h"
 #include "app_config.h"
 #include "menu_ui.h"
+#include "ble_sync.h"
 
 #define ACCENT lv_color_hex(0x00C8FF)
 
@@ -17,7 +18,7 @@ static void (*back_cb)() = nullptr;
 
 static lv_obj_t *scr, *title, *b_back, *l_back;
 static lv_obj_t *c_list, *c_clock, *c_theme;
-static lv_obj_t *row_box[2][2], *row_lbl[2][2];   // [0] = list rows, [1] = theme rows
+static lv_obj_t *row_box[2][3], *row_lbl[2][3];   // [0] = list rows (Clock, Themes, Bluetooth), [1] = theme rows
 static lv_obj_t *tick[2];                         // check marks next to Dark / Light
 static lv_obj_t *box_h, *box_m, *l_h, *l_m, *l_cap, *l_colon, *l_hint;
 
@@ -53,8 +54,11 @@ static void refresh() {
     lv_obj_set_style_outline_width(b_back, sel == 0 ? 2 : 0, 0);
 
     for (int r = 0; r < 2; r++) {
-        for (int i = 0; i < 2; i++) style_row(row_box[r][i], row_lbl[r][i], sel == i + 1);
+        for (int i = 0; i < 3; i++) {
+            if (row_box[r][i]) style_row(row_box[r][i], row_lbl[r][i], sel == i + 1);
+        }
     }
+    lv_label_set_text(row_lbl[0][2], ble_sync_enabled() ? "Bluetooth: On" : "Bluetooth: Off");
     lv_obj_set_style_text_color(tick[0], ACCENT, 0);
     lv_obj_set_style_text_color(tick[1], ACCENT, 0);
     if (g_cfg.theme == 0) { lv_obj_remove_flag(tick[0], LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(tick[1], LV_OBJ_FLAG_HIDDEN); }
@@ -96,12 +100,13 @@ static void key_ev(lv_event_t *e) {
         }
     } else {
         if (k == LV_KEY_UP || k == LV_KEY_LEFT) { if (sel > 0) sel--; }
-        else if (k == LV_KEY_DOWN || k == LV_KEY_RIGHT) { if (sel < 2) sel++; }
+        else if (k == LV_KEY_DOWN || k == LV_KEY_RIGHT) { if (sel < (page == P_LIST ? 3 : 2)) sel++; }
         else if (k == LV_KEY_ENTER) {
             if (page == P_LIST) {
                 if (sel == 0) { if (back_cb) back_cb(); return; }
                 if (sel == 1) { page = P_CLOCK; sel = 1; hour_v = rtc_hour(); min_v = rtc_minute(); editing = false; }
-                else { page = P_THEME; sel = g_cfg.theme ? 2 : 1; }
+                else if (sel == 2) { page = P_THEME; sel = g_cfg.theme ? 2 : 1; }
+                else ble_sync_set_enabled(!ble_sync_enabled());   // Bluetooth on/off
             } else {   // themes
                 if (sel == 0) { page = P_LIST; sel = 2; }
                 else {
@@ -118,7 +123,7 @@ static void key_ev(lv_event_t *e) {
 static lv_obj_t *make_container(lv_obj_t *parent) {
     lv_obj_t *c = lv_obj_create(parent);
     lv_obj_set_size(c, 320, 130);
-    lv_obj_set_pos(c, 0, 42);
+    lv_obj_set_pos(c, 0, 36);
     lv_obj_set_style_bg_opa(c, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(c, 0, 0);
     lv_obj_set_style_pad_all(c, 0, 0);
@@ -128,8 +133,8 @@ static lv_obj_t *make_container(lv_obj_t *parent) {
 
 static void make_row(lv_obj_t *parent, int idx, int r, const char *text) {
     lv_obj_t *b = lv_obj_create(parent);
-    lv_obj_set_size(b, 220, 40);
-    lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 10 + idx * 52);
+    lv_obj_set_size(b, 220, 30);
+    lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 2 + idx * 36);
     lv_obj_set_style_radius(b, 12, 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(b, 0, 0);
@@ -195,6 +200,7 @@ lv_obj_t *settings_ui_create(void (*on_back)()) {
     c_list = make_container(scr);
     make_row(c_list, 0, 0, "Clock");
     make_row(c_list, 1, 0, "Themes");
+    make_row(c_list, 2, 0, "Bluetooth");
 
     // page 2: set the time
     c_clock = make_container(scr);
