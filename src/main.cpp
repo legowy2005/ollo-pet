@@ -5,6 +5,7 @@
 #include "menu_ui.h"
 #include "app_config.h"
 #include "ble_sync.h"
+#include "pins.h"
 
 // ---------- Display (ST7789 172x320) ----------
 class LGFX : public lgfx::LGFX_Device {
@@ -23,17 +24,17 @@ public:
             cfg.spi_3wire = true;
             cfg.use_lock = true;
             cfg.dma_channel = SPI_DMA_CH_AUTO;
-            cfg.pin_sclk = 13;
-            cfg.pin_mosi = 12;
+            cfg.pin_sclk = PIN_TFT_SCLK;
+            cfg.pin_mosi = PIN_TFT_MOSI;
             cfg.pin_miso = -1;
-            cfg.pin_dc = 10;
+            cfg.pin_dc = PIN_TFT_DC;
             _bus.config(cfg);
             _panel.setBus(&_bus);
         }
         {
             auto cfg = _panel.config();
-            cfg.pin_cs = 9;
-            cfg.pin_rst = 11;
+            cfg.pin_cs = PIN_TFT_CS;
+            cfg.pin_rst = PIN_TFT_RST;
             cfg.pin_busy = -1;
             cfg.panel_width = 172;
             cfg.panel_height = 320;
@@ -49,7 +50,7 @@ public:
         }
         {
             auto cfg = _light.config();
-            cfg.pin_bl = 8;
+            cfg.pin_bl = PIN_TFT_BL;
             cfg.invert = false;
             cfg.freq = 44100;
             cfg.pwm_channel = 7;
@@ -127,6 +128,67 @@ static void poll_serial() {
     }
 }
 
+// ---------- Hardware input: buttons + rotary encoder ----------
+// Buttons use the ESP32's internal pull-ups, so wire each one between its pin and GND.
+// Button 1 = Right, Button 2 = Left. Encoder: clockwise = Right, counter-clockwise = Left.
+struct Btn { uint8_t pin; uint32_t key; bool stable; bool last_raw; uint32_t t; };
+static Btn btns[] = {
+    { PIN_BTN1, LV_KEY_RIGHT, true, true, 0 },
+    { PIN_BTN2, LV_KEY_LEFT,  true, true, 0 },
+};
+
+static void buttons_init() {
+    for (auto &b : btns) pinMode(b.pin, INPUT_PULLUP);
+}
+
+static void poll_buttons() {
+    uint32_t now = millis();
+    for (auto &b : btns) {
+        bool raw = digitalRead(b.pin);
+        if (raw != b.last_raw) { b.last_raw = raw; b.t = now; }
+        if (raw != b.stable && now - b.t >= BUTTON_DEBOUNCE_MS) {
+            b.stable = raw;
+            if (!raw) q_push(b.key);          // pressed (pin pulled to GND)
+        }
+    }
+}
+
+#if ENCODER_ENABLED
+static volatile int8_t enc_acc = 0;           // accumulated quadrature steps
+static volatile int8_t enc_clicks = 0;        // finished clicks waiting to be read
+static volatile uint8_t enc_state = 0;
+
+static void IRAM_ATTR enc_isr() {
+    static const int8_t T[16] = { 0,-1,1,0, 1,0,0,-1, -1,0,0,1, 0,1,-1,0 };
+    uint8_t cur = (digitalRead(PIN_ENC_A) << 1) | digitalRead(PIN_ENC_B);
+    enc_acc += T[((enc_state << 2) | cur) & 0x0F];
+    enc_state = cur;
+    if (enc_acc >= ENCODER_STEPS_PER_CLICK)       { enc_acc = 0; enc_clicks++; }
+    else if (enc_acc <= -ENCODER_STEPS_PER_CLICK) { enc_acc = 0; enc_clicks--; }
+}
+
+static void encoder_init() {
+    pinMode(PIN_ENC_A, INPUT_PULLUP);
+    pinMode(PIN_ENC_B, INPUT_PULLUP);
+    enc_state = (digitalRead(PIN_ENC_A) << 1) | digitalRead(PIN_ENC_B);
+    attachInterrupt(digitalPinToInterrupt(PIN_ENC_A), enc_isr, CHANGE);
+    attachInterrupt(digitalPinToInterrupt(PIN_ENC_B), enc_isr, CHANGE);
+}
+
+static void poll_encoder() {
+    noInterrupts();
+    int8_t n = enc_clicks;
+    enc_clicks = 0;
+    interrupts();
+    if (ENCODER_REVERSE) n = -n;
+    while (n > 0) { q_push(LV_KEY_RIGHT); n--; }
+    while (n < 0) { q_push(LV_KEY_LEFT);  n++; }
+}
+#else
+static void encoder_init() {}
+static void poll_encoder() {}
+#endif
+
 static void keypad_read_cb(lv_indev_t *, lv_indev_data_t *data) {
     if (q_head == q_tail) {
         data->state = LV_INDEV_STATE_RELEASED;
@@ -146,6 +208,8 @@ static void keypad_read_cb(lv_indev_t *, lv_indev_data_t *data) {
 // ---------- Setup / loop ----------
 void setup() {
     Serial.begin(115200);
+    buttons_init();
+    encoder_init();
 
     tft.init();
     tft.setRotation(1);   // landscape 320x172
@@ -174,7 +238,9 @@ void setup() {
 }
 
 void loop() {
-    poll_serial();
+    poll_serial();   // keyboard (kept as a backup)
+    poll_buttons();
+    poll_encoder();
     ble_sync_poll();
     lv_timer_handler();
     delay(5);
