@@ -5,7 +5,7 @@ AppConfig g_cfg;
 static AppConfig tmp;   // scratch copy, static because AppConfig is too big for the task stack
 
 static const char *DEFAULT_JSON =
-    "{\"menu\":[\"games\",\"hacking\",\"todo\",\"settings\",\"recorder\"],"
+    "{\"menu\":[\"games\",\"hacking\",\"todo\",\"settings\",\"recorder\",\"sync\"],"
     "\"folders\":{\"games\":[\"clicker\",\"rocket\",\"pong\"],"
     "\"hacking\":[\"spoofer\",\"wall_sensor\",\"laser_mic\"]}}";
 
@@ -93,6 +93,13 @@ static void load_apps() {
     }
 }
 
+// layouts saved before Sync existed get it added to the main menu
+static void ensure_sync() {
+    for (int i = 0; i < g_cfg.menu.n; i++)
+        if (!strcmp(g_cfg.menu.id[i], "sync")) return;
+    if (g_cfg.menu.n < CFG_MAX_ITEMS) strlcpy(g_cfg.menu.id[g_cfg.menu.n++], "sync", sizeof(g_cfg.menu.id[0]));
+}
+
 static bool parse(const char *json, AppConfig &out) {
     JsonDocument doc;
     if (deserializeJson(doc, json)) return false;
@@ -157,6 +164,7 @@ void config_load() {
         loaded = parse(s.c_str(), g_cfg);
     }
     if (!loaded) parse(DEFAULT_JSON, g_cfg);
+    ensure_sync();
 
     if (!storage_ext_ready()) return;
     if (g_cfg.n_custom > 0) config_save();   // move apps saved by older firmware

@@ -3,6 +3,7 @@
 #include "recorder_ui.h"
 #include "settings_ui.h"
 #include "rtc_soft.h"
+#include "ble_sync.h"
 #include "theme.h"
 #include <stdio.h>
 #include <string.h>
@@ -17,6 +18,7 @@ struct AppInfo { const char *id; const char *name; bool folder; };
 static const AppInfo kApps[] = {
     {"games", "Games", true}, {"hacking", "Hacking tools", true}, {"todo", "TO-DO", false},
     {"settings", "Settings", false}, {"recorder", "Recorder", false},
+    {"sync", "Sync", false},
     {"clicker", "Clicker", false}, {"rocket", "Rocket", false}, {"pong", "Pong", false},
     {"spoofer", "spoofer", false}, {"wall_sensor", "wall sensor", false}, {"laser_mic", "laser mic", false},
 };
@@ -292,6 +294,41 @@ static void open_custom(const CustomApp &a) {
     lv_screen_load(scr);
 }
 
+// ---------- Sync: asks the app to copy the pet's files ----------
+static lv_obj_t *sync_lbl = nullptr;
+
+void menu_ui_sync_status(const char *text) {
+    if (sync_lbl) lv_label_set_text(sync_lbl, text);
+}
+
+static void sync_key_ev(lv_event_t *e) {
+    if (lv_event_get_key(e) == LV_KEY_ENTER) go_back();
+}
+
+static void open_sync() {
+    ui_raw_keys = true;
+    lv_obj_t *scr = new_screen();
+
+    lv_obj_t *t = lv_label_create(scr);
+    lv_label_set_text(t, "Sync");
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(t, theme_fg(), 0);
+    lv_obj_align(t, LV_ALIGN_TOP_LEFT, 12, 8);
+
+    lv_obj_t *back = make_back(scr);
+    lv_obj_set_style_outline_width(back, 2, 0);
+
+    sync_lbl = lv_label_create(scr);
+    lv_obj_set_style_text_color(sync_lbl, theme_fg(), 0);
+    lv_obj_align(sync_lbl, LV_ALIGN_CENTER, 0, 10);
+    lv_obj_add_event_cb(scr, [](lv_event_t *) { sync_lbl = nullptr; }, LV_EVENT_DELETE, nullptr);
+
+    lv_obj_add_event_cb(scr, sync_key_ev, LV_EVENT_KEY, nullptr);
+    focus_screen(scr);
+    lv_screen_load(scr);
+    menu_ui_sync_status(ble_sync_request_files());
+}
+
 static void open_by_id(const char *id) {
     const CustomApp *custom = config_custom(id);
     if (custom) { open_custom(*custom); return; }
@@ -299,6 +336,7 @@ static void open_by_id(const char *id) {
     else if (!strcmp(id, "hacking")) open_grid("Hacking tools", g_cfg.hacking);
     else if (!strcmp(id, "settings")) open_settings();
     else if (!strcmp(id, "recorder")) open_recorder();
+    else if (!strcmp(id, "sync")) open_sync();
     else printf("%s not built yet\n", id);
 }
 

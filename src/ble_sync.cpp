@@ -2,6 +2,7 @@
 #include "app_config.h"
 #include "menu_ui.h"
 #include "rtc_soft.h"
+#include "storage.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <NimBLEDevice.h>
@@ -25,7 +26,8 @@ static String pending;     // finished line waiting for loop()
 static bool have_line = false;
 
 class ServerCb : public NimBLEServerCallbacks {
-    void onConnect(NimBLEServer *, NimBLEConnInfo &) override {
+    void onConnect(NimBLEServer *server, NimBLEConnInfo &info) override {
+        server->updateConnParams(info.getConnHandle(), 12, 24, 0, 200);   // faster file transfer
         connected = true;
         chunk = 20;
     }
@@ -88,6 +90,92 @@ static void send_state() {
     send_line(out);
 }
 
+// ---------- file sync (device -> app) ----------
+static File xf;                  // file being sent
+static uint32_t x_left = 0;
+static uint8_t x_buf[180];
+static size_t x_len = 0;         // bytes read but not accepted by the radio yet
+
+static void xfer_stop() {
+    if (xf) xf.close();
+    x_left = 0;
+    x_len = 0;
+}
+
+// sends a few chunks per loop() so the screen and buttons stay alive
+static void xfer_pump() {
+    for (int i = 0; i < 8 && x_left; i++) {
+        if (!x_len) x_len = xf.read(x_buf, min((uint32_t)chunk, x_left));
+        if (!x_len) { xfer_stop(); return; }          // read error, the app times out
+        if (!tx->notify(x_buf, x_len)) return;        // radio busy, retry next time
+        x_left -= x_len;
+        x_len = 0;
+    }
+    if (!x_left) xfer_stop();
+}
+
+static void list_dir(JsonArray out, fs::FS &fs, const char *vol, const char *dir) {
+    File root = fs.open(dir);
+    if (!root) return;
+    for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+        if (f.isDirectory()) continue;
+        String name = f.name();
+        name = name.substring(name.lastIndexOf('/') + 1);
+        if (name.endsWith(".tmp")) continue;
+        String path = String(dir);
+        if (!path.endsWith("/")) path += "/";
+        path += name;
+        JsonObject o = out.add<JsonObject>();
+        o["v"] = vol;
+        o["p"] = path;
+        o["s"] = f.size();
+    }
+}
+
+static void send_file_list() {
+    if (!storage_ext_ready()) { send_line("{\"ok\":false,\"err\":\"no external flash\"}"); return; }
+    JsonDocument doc;
+    doc["ok"] = true;
+    JsonArray files = doc["files"].to<JsonArray>();
+    list_dir(files, recFS, "rec", "/");
+    list_dir(files, dataFS, "data", "/apps");
+    list_dir(files, dataFS, "data", "/save");
+    list_dir(files, dataFS, "data", "/misc");
+    String out;
+    serializeJson(doc, out);
+    send_line(out);
+}
+
+// "rec /rec_0001_123.wav" or "data /save/pong.bin"
+static void start_file(const String &arg) {
+    xfer_stop();
+    int sp = arg.indexOf(' ');
+    String vol = arg.substring(0, sp), path = arg.substring(sp + 1);
+    if (sp > 0 && storage_ext_ready() && path.startsWith("/") && path.indexOf("..") < 0)
+        xf = (vol == "rec" ? recFS : dataFS).open(path, "r");
+    if (!xf) { send_line("{\"ok\":false,\"err\":\"file not found\"}"); return; }
+    x_left = xf.size();
+    send_line(String("{\"ok\":true,\"size\":") + x_left + "}");   // raw bytes follow
+    if (!x_left) xfer_stop();
+}
+
+// "1 5" = progress, "END 5" = finished, "FAIL"
+static void show_progress(const String &arg) {
+    String s;
+    if (arg.startsWith("END ")) s = arg.substring(4) == "0" ? String("Already up to date") : "Done! " + arg.substring(4) + " files synced";
+    else if (arg == "FAIL") s = "Sync failed";
+    else { s = "Syncing " + arg; s.replace(" ", " / "); s.replace("Syncing / ", "Syncing "); }
+    menu_ui_sync_status(s.c_str());
+    send_line("{\"ok\":true}");
+}
+
+const char *ble_sync_request_files() {
+    if (!ble_on) return "Turn on Bluetooth in Settings";
+    if (!connected) return "Press CONNECT in the app first";
+    send_line("{\"ev\":\"sync\"}");
+    return "Waiting for the app...";
+}
+
 static bool load_pref() {
     Preferences p;
     p.begin("ollo", false);
@@ -129,6 +217,7 @@ static void ble_start() {
 }
 
 static void ble_stop() {
+    xfer_stop();
     NimBLEDevice::deinit(true);       // shuts the radio down completely
     tx = nullptr;
     connected = false;
@@ -160,6 +249,10 @@ void ble_sync_set_enabled(bool on) {
 
 void ble_sync_poll() {
     if (!ble_on) return;
+    if (x_left) {
+        if (connected) { xfer_pump(); return; }
+        xfer_stop();
+    }
     String line;
     {
         std::lock_guard<std::mutex> lock(mtx);
@@ -174,6 +267,12 @@ void ble_sync_poll() {
     } else if (line.startsWith("TIME ")) {
         rtc_set_epoch(strtoul(line.c_str() + 5, nullptr, 10));   // local time, seconds since 1970
         send_line("{\"ok\":true}");
+    } else if (line == "LS") {
+        send_file_list();
+    } else if (line.startsWith("PULL ")) {
+        start_file(line.substring(5));
+    } else if (line.startsWith("SYNC ")) {
+        show_progress(line.substring(5));
     } else if (line.startsWith("{")) {
         if (config_apply_json(line.c_str())) {
             menu_ui_reload();
