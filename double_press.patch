@@ -1,0 +1,49 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index 7cdf34d..14f1186 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -133,7 +133,7 @@ static void poll_serial() {
+ // ---------- Hardware input: buttons + rotary encoder ----------
+ // Buttons use the ESP32's internal pull-ups, so wire each one between its pin and GND.
+ // Button 1 = Right, Button 2 = Left. Encoder: clockwise = Right, counter-clockwise = Left.
+-struct Btn { uint8_t pin; uint32_t key; bool stable; bool last_raw; uint32_t t; };
++struct Btn { uint8_t pin; uint32_t key; bool stable; bool last_raw; uint32_t t; bool waiting; uint32_t pressed_at; };
+ static Btn btns[] = {
+     { PIN_BTN1, LV_KEY_RIGHT, true, true, 0 },
+     { PIN_BTN2, LV_KEY_LEFT,  true, true, 0 },
+@@ -150,7 +150,21 @@ static void poll_buttons() {
+         if (raw != b.last_raw) { b.last_raw = raw; b.t = now; }
+         if (raw != b.stable && now - b.t >= BUTTON_DEBOUNCE_MS) {
+             b.stable = raw;
+-            if (!raw) q_push(b.key);          // pressed (pin pulled to GND)
++            if (!raw) {                       // pressed (pin pulled to GND)
++                if (b.waiting) {              // second press = select
++                    b.waiting = false;
++                    q_push(LV_KEY_ENTER);
++                } else {
++                    for (auto &o : btns)      // other button's single press goes first
++                        if (o.waiting) { o.waiting = false; q_push(o.key); }
++                    b.waiting = true;
++                    b.pressed_at = now;
++                }
++            }
++        }
++        if (b.waiting && now - b.pressed_at >= DOUBLE_PRESS_MS) {   // it was a single press
++            b.waiting = false;
++            q_push(b.key);
+         }
+     }
+ }
+diff --git a/src/pins.h b/src/pins.h
+index f733c35..6f1a361 100644
+--- a/src/pins.h
++++ b/src/pins.h
+@@ -46,4 +46,5 @@
+ // ---------- Buttons (active LOW, internal pull-ups) ----------
+ #define PIN_BTN1               35   // Right
+ #define PIN_BTN2               36   // Left
+-#define BUTTON_DEBOUNCE_MS     25
+\ No newline at end of file
++#define BUTTON_DEBOUNCE_MS     25
++#define DOUBLE_PRESS_MS       300   // press twice within this time = select
+\ No newline at end of file

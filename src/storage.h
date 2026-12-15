@@ -55,13 +55,14 @@ class RecWriter {
 public:
     bool     begin();                          // opens the next /rec_NNNN.wav
     size_t   write(const uint8_t *d, size_t n);
+    void     flush() { if (_f) _f.flush(); }
     bool     end();                            // finalises the WAV header and closes
     void     abort();                          // closes and deletes the file
     uint32_t seconds() const { return _bytes / (REC_SAMPLE_RATE * 2); }
     const char *path() const { return _path; }
 private:
     File     _f;
-    char     _path[24] = {0};
+    char     _path[40] = {0};
     uint32_t _bytes = 0;
 };
 

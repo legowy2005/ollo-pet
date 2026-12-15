@@ -5,6 +5,7 @@
 #include "menu_ui.h"
 #include "app_config.h"
 #include "ble_sync.h"
+#include "storage.h"
 #include "pins.h"
 
 // ---------- Display (ST7789 172x320) ----------
@@ -116,6 +117,7 @@ static void poll_serial() {
             else if (c == 's' || c == 'S') q_push(LV_KEY_DOWN);
             else if (c == 'a' || c == 'A') q_push(LV_KEY_LEFT);
             else if (c == 'd' || c == 'D') q_push(LV_KEY_RIGHT);
+            else if (c == 'i' || c == 'I') storage_print_report();
         } else if (esc_state == 1) {
             esc_state = (c == '[' || c == 'O') ? 2 : 0;
         } else {
@@ -131,7 +133,7 @@ static void poll_serial() {
 // ---------- Hardware input: buttons + rotary encoder ----------
 // Buttons use the ESP32's internal pull-ups, so wire each one between its pin and GND.
 // Button 1 = Right, Button 2 = Left. Encoder: clockwise = Right, counter-clockwise = Left.
-struct Btn { uint8_t pin; uint32_t key; bool stable; bool last_raw; uint32_t t; };
+struct Btn { uint8_t pin; uint32_t key; bool stable; bool last_raw; uint32_t t; bool waiting; uint32_t pressed_at; };
 static Btn btns[] = {
     { PIN_BTN1, LV_KEY_RIGHT, true, true, 0 },
     { PIN_BTN2, LV_KEY_LEFT,  true, true, 0 },
@@ -148,7 +150,21 @@ static void poll_buttons() {
         if (raw != b.last_raw) { b.last_raw = raw; b.t = now; }
         if (raw != b.stable && now - b.t >= BUTTON_DEBOUNCE_MS) {
             b.stable = raw;
-            if (!raw) q_push(b.key);          // pressed (pin pulled to GND)
+            if (!raw) {                       // pressed (pin pulled to GND)
+                if (b.waiting) {              // second press = select
+                    b.waiting = false;
+                    q_push(LV_KEY_ENTER);
+                } else {
+                    for (auto &o : btns)      // other button's single press goes first
+                        if (o.waiting) { o.waiting = false; q_push(o.key); }
+                    b.waiting = true;
+                    b.pressed_at = now;
+                }
+            }
+        }
+        if (b.waiting && now - b.pressed_at >= DOUBLE_PRESS_MS) {   // it was a single press
+            b.waiting = false;
+            q_push(b.key);
         }
     }
 }
@@ -206,6 +222,7 @@ static void keypad_read_cb(lv_indev_t *, lv_indev_data_t *data) {
 }
 
 // ---------- Setup / loop ----------
+
 void setup() {
     Serial.begin(115200);
     buttons_init();
@@ -232,6 +249,7 @@ void setup() {
     lv_group_set_default(g);
     lv_indev_set_group(kb, g);
 
+    storage_init();   // must run before config_load()
     config_load();
     menu_ui_init();   // boot into the main menu
     ble_sync_init();  // let the editor app connect over Bluetooth
@@ -242,6 +260,7 @@ void loop() {
     poll_buttons();
     poll_encoder();
     ble_sync_poll();
+    rec_poll();
     lv_timer_handler();
     delay(5);
 }

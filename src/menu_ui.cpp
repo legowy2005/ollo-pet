@@ -237,6 +237,7 @@ static void open_grid(const char *title, const IdList &list) {
 
 static void open_recorder() {
     ui_raw_keys = false;                       // recorder moves focus with PREV/NEXT
+    lv_indev_wait_release(lv_indev_active());  // the Enter that opened it must not start recording
     lv_screen_load(recorder_ui_create(go_back));
 }
 

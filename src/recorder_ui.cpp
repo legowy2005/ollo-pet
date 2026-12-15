@@ -9,13 +9,7 @@ static uint32_t elapsed_ms = 0;
 static uint32_t last_tick = 0;
 static void (*back_cb)() = nullptr;
 static lv_obj_t *lbl_main = nullptr;
-
-// ---- weak backend stubs (replace later) ----
-__attribute__((weak)) void rec_start()   { printf("rec_start\n"); }
-__attribute__((weak)) void rec_pause()   { printf("rec_pause\n"); }
-__attribute__((weak)) void rec_resume()  { printf("rec_resume\n"); }
-__attribute__((weak)) void rec_save()    { printf("rec_save %lu ms\n", (unsigned long)elapsed_ms); }
-__attribute__((weak)) void rec_discard() { printf("rec_discard\n"); }
+static lv_timer_t *timer = nullptr;
 
 // ---- UI state ----
 static void refresh() {
@@ -37,6 +31,7 @@ static void reset() {
 
 static void tick_cb(lv_timer_t *) {
     uint32_t now = lv_tick_get();
+    if (state != REC_IDLE && !rec_is_active()) { reset(); return; }   // flash got full
     if (state == REC_RECORDING) {
         elapsed_ms += now - last_tick;
         refresh();
@@ -47,7 +42,7 @@ static void tick_cb(lv_timer_t *) {
 // ---- events ----
 static void main_cb(lv_event_t *) {
     last_tick = lv_tick_get();
-    if (state == REC_IDLE)           { rec_start();  state = REC_RECORDING; }
+    if (state == REC_IDLE)           { if (!rec_start()) { lv_label_set_text(lbl_main, "error"); return; } state = REC_RECORDING; }
     else if (state == REC_RECORDING) { rec_pause();  state = REC_PAUSED; }
     else                             { rec_resume(); state = REC_RECORDING; }
     refresh();
@@ -59,13 +54,13 @@ static void discard_cb(lv_event_t *) {
 }
 
 static void save_cb(lv_event_t *) {
-    if (state != REC_IDLE && elapsed_ms > 0) rec_save();
+    if (state != REC_IDLE) rec_save();
     reset();
 }
 
 static void back_btn_cb(lv_event_t *) {
     // leaving mid-recording saves it so nothing is lost
-    if (state != REC_IDLE && elapsed_ms > 0) rec_save();
+    if (state != REC_IDLE) rec_save();
     reset();
     if (back_cb) back_cb();
 }
@@ -94,7 +89,8 @@ static lv_obj_t *make_circle(lv_obj_t *parent, int size, const char *text,
 
 lv_obj_t *recorder_ui_create(void (*on_back)()) {
     back_cb = on_back;
-    reset();
+    state = REC_IDLE;      // the old label is gone, so no refresh() here
+    elapsed_ms = 0;
 
     lv_obj_t *scr = lv_obj_create(nullptr);
     lv_obj_set_style_bg_color(scr, theme_bg(), 0);
@@ -142,7 +138,8 @@ lv_obj_t *recorder_ui_create(void (*on_back)()) {
     }
 
     last_tick = lv_tick_get();
-    lv_timer_create(tick_cb, 200, nullptr);
+    timer = lv_timer_create(tick_cb, 200, nullptr);
+    lv_obj_add_event_cb(scr, [](lv_event_t *) { lv_timer_delete(timer); }, LV_EVENT_DELETE, nullptr);
     refresh();
     return scr;
 }

@@ -1,5 +1,6 @@
 #include "storage.h"
 #include "pins.h"
+#include "rtc_soft.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -50,7 +51,7 @@ static bool attach_chip() {
 
     uint32_t id = 0;
     esp_flash_read_id(ext_flash, &id);
-    if (id != FLASH_JEDEC_ID) {
+    if (id != FLASH_JEDEC_ID && id != 0xEF7018) {   // 0xEF7018 = W25Q128 "-M" version
         Serial.printf("[storage] unexpected flash ID 0x%06X (expected 0x%06X)\n",
                       (unsigned)id, (unsigned)FLASH_JEDEC_ID);
         return false;
@@ -216,7 +217,7 @@ void storage_rec_repair() {
 bool RecWriter::begin() {
     if (!ext_ok) return false;
     if (recFS.totalBytes() < recFS.usedBytes() + REC_MIN_FREE_BYTES) return false;
-    snprintf(_path, sizeof(_path), "/rec_%04u.wav", (unsigned)next_rec_index());
+    snprintf(_path, sizeof(_path), "/rec_%04u_%lu.wav", (unsigned)next_rec_index(), rtc_epoch());   // time is kept in the name
     _f = recFS.open(_path, "w");
     if (!_f) return false;
     WavHeader h; wav_fill(h, 0);

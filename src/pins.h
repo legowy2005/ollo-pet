@@ -18,15 +18,15 @@
 
 // ---------- External SPI flash: Winbond W25Q128 (128 Mbit = 16 MB, 3.3V) ----------
 // D0 = DI (MOSI, IO0), D1 = DO (MISO, IO1). Tie WP (IO2) and HOLD (IO3) to 3.3V.
-#define PIN_FLASH_D1    6
+#define PIN_FLASH_D1    2    // DO (data out of flash)
 #define PIN_FLASH_SCK   7
-#define PIN_FLASH_D0    2
+#define PIN_FLASH_D0    6    // DI (data into flash)
 #define PIN_FLASH_CS    3
 #define PIN_FLASH_MOSI  PIN_FLASH_D0
 #define PIN_FLASH_MISO  PIN_FLASH_D1
 #define FLASH_CHIP_NAME   "W25Q128"
 #define FLASH_SIZE_BYTES  (16UL * 1024UL * 1024UL)
-#define FLASH_JEDEC_ID    0xEF4018   // Winbond, W25Q128 (read with command 0x9F)
+#define FLASH_JEDEC_ID     0x0B4018   // Winbond, W25Q128 (read with command 0x9F)
 
 // ---------- I2S microphone ----------
 #define PIN_MIC_SD     37
@@ -47,3 +47,4 @@
 #define PIN_BTN1               35   // Right
 #define PIN_BTN2               36   // Left
 #define BUTTON_DEBOUNCE_MS     25
+#define DOUBLE_PRESS_MS       300   // press twice within this time = select

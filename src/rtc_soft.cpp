@@ -55,6 +55,7 @@ void rtc_set(int hour, int minute) {
     rtc_set_epoch(day * 86400UL + (uint32_t)hour * 3600 + (uint32_t)minute * 60);
 }
 
+unsigned long rtc_epoch() { return now_epoch(); }
 int rtc_hour()    { return (now_epoch() % 86400) / 3600; }
 int rtc_minute()  { return (now_epoch() % 3600) / 60; }
 int rtc_weekday() { return (int)((now_epoch() / 86400 + 4) % 7); }   // 1970-01-01 was a Thursday

@@ -1,0 +1,535 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index 14f1186..1555095 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -259,6 +259,7 @@ void loop() {
+     poll_buttons();
+     poll_encoder();
+     ble_sync_poll();
++    rec_poll();
+     lv_timer_handler();
+     delay(5);
+ }
+\ No newline at end of file
+diff --git a/src/menu_ui.cpp b/src/menu_ui.cpp
+index d18842b..dbc461f 100644
+--- a/src/menu_ui.cpp
++++ b/src/menu_ui.cpp
+@@ -237,6 +237,7 @@ static void open_grid(const char *title, const IdList &list) {
+ 
+ static void open_recorder() {
+     ui_raw_keys = false;                       // recorder moves focus with PREV/NEXT
++    lv_indev_wait_release(lv_indev_active());  // the Enter that opened it must not start recording
+     lv_screen_load(recorder_ui_create(go_back));
+ }
+ 
+diff --git a/src/rec_audio.cpp b/src/rec_audio.cpp
+new file mode 100644
+index 0000000..f336782
+--- /dev/null
++++ b/src/rec_audio.cpp
+@@ -0,0 +1,96 @@
++// INMP441 microphone -> WAV file on the external flash.
++#include <Arduino.h>
++#include <driver/i2s.h>
++#include "recorder_ui.h"
++#include "storage.h"
++#include "pins.h"
++
++#define MIC_PORT  I2S_NUM_0
++#define MIC_SHIFT 14          // lower number = louder (16 = no extra gain)
++
++static RecWriter rec;
++static bool active = false, paused = false;
++static uint32_t last_flush = 0, skip = 0;
++static int peak = 0;
++
++static bool mic_start() {
++    i2s_config_t cfg = {};
++    cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX);
++    cfg.sample_rate = REC_SAMPLE_RATE;
++    cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;
++    cfg.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;   // INMP441 L/R pin -> GND
++    cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;
++    cfg.dma_buf_count = 16;                           // ~0.5 s, rides out slow flash writes
++    cfg.dma_buf_len = 512;
++
++    i2s_pin_config_t pins = {};
++    pins.mck_io_num = I2S_PIN_NO_CHANGE;
++    pins.bck_io_num = PIN_MIC_SCK;
++    pins.ws_io_num = PIN_MIC_WS;
++    pins.data_out_num = I2S_PIN_NO_CHANGE;
++    pins.data_in_num = PIN_MIC_SD;
++
++    if (i2s_driver_install(MIC_PORT, &cfg, 0, nullptr) != ESP_OK) return false;
++    if (i2s_set_pin(MIC_PORT, &pins) != ESP_OK) { i2s_driver_uninstall(MIC_PORT); return false; }
++    return true;
++}
++
++static void stop() {
++    active = false;
++    i2s_driver_uninstall(MIC_PORT);
++}
++
++bool rec_start() {
++    if (active) return true;
++    if (!mic_start()) { Serial.println("[rec] mic init failed"); return false; }
++    if (!rec.begin()) { Serial.println("[rec] no flash / full"); i2s_driver_uninstall(MIC_PORT); return false; }
++    active = true;
++    paused = false;
++    peak = 0;
++    skip = REC_SAMPLE_RATE / 10;     // drop the mic's start-up noise
++    last_flush = millis();
++    return true;
++}
++
++void rec_pause()  { paused = true; }
++void rec_resume() { paused = false; }
++
++void rec_save() {
++    if (!active) return;
++    stop();
++    rec.end();
++    Serial.printf("[rec] saved %s, peak %d\n", rec.path(), peak);   // peak 0 = check mic wiring
++}
++
++void rec_discard() {
++    if (!active) return;
++    stop();
++    rec.abort();
++}
++
++bool rec_is_active() { return active; }
++
++void rec_poll() {
++    if (!active) return;
++    static int32_t in[512];
++    static int16_t out[512];
++    for (int round = 0; round < 16; round++) {
++        size_t got = 0;
++        i2s_read(MIC_PORT, in, sizeof(in), &got, 0);
++        int n = got / sizeof(int32_t);
++        if (n == 0) break;
++        if (paused) continue;                // keep draining, store nothing
++        int m = 0;
++        for (int i = 0; i < n; i++) {
++            if (skip) { skip--; continue; }
++            int32_t v = constrain(in[i] >> MIC_SHIFT, -32768, 32767);
++            if (abs(v) > peak) peak = abs(v);
++            out[m++] = (int16_t)v;
++        }
++        if (rec.write((uint8_t *)out, m * 2) != (size_t)(m * 2)) {   // flash full
++            rec_save();
++            return;
++        }
++    }
++    if (millis() - last_flush > 5000) { rec.flush(); last_flush = millis(); }   // power-cut safety
++}
+diff --git a/src/rec_list_ui.cpp b/src/rec_list_ui.cpp
+new file mode 100644
+index 0000000..1a93a56
+--- /dev/null
++++ b/src/rec_list_ui.cpp
+@@ -0,0 +1,162 @@
++#include "rec_list_ui.h"
++#include "storage.h"
++#include "theme.h"
++#include <lvgl.h>
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
++
++#define ACCENT lv_color_hex(0x00C8FF)
++#define MAX_REC 64
++#define ROWS 4
++
++struct RecInfo { char file[40]; unsigned idx; unsigned long epoch, bytes; };
++
++static RecInfo recs[MAX_REC];
++static int n_rec, sel, cur, d_sel;       // sel: 0 = Back, 1.. = recording
++static bool detail, confirm;
++static lv_obj_t *scr, *prev_scr;
++
++static void scan() {
++    n_rec = 0;
++    if (!storage_ext_ready()) return;
++    File root = recFS.open("/");
++    if (!root) return;
++    for (File f = root.openNextFile(); f; f = root.openNextFile()) {
++        const char *nm = f.name();
++        const char *slash = strrchr(nm, '/');
++        if (slash) nm = slash + 1;
++        RecInfo r = {};
++        if (sscanf(nm, "rec_%u_%lu", &r.idx, &r.epoch) < 1) continue;
++        strlcpy(r.file, nm, sizeof(r.file));
++        r.bytes = f.size();
++        // keep the list sorted, newest first
++        int i = 0;
++        while (i < n_rec && recs[i].idx > r.idx) i++;
++        if (i >= MAX_REC) continue;
++        if (n_rec < MAX_REC) n_rec++;
++        for (int j = n_rec - 1; j > i; j--) recs[j] = recs[j - 1];
++        recs[i] = r;
++    }
++}
++
++static lv_obj_t *text(const char *s, lv_align_t align, int x, int y, lv_color_t color, bool selected) {
++    lv_obj_t *l = lv_label_create(scr);
++    lv_label_set_text(l, s);
++    lv_obj_set_style_text_color(l, color, 0);
++    lv_obj_set_style_outline_color(l, ACCENT, 0);
++    lv_obj_set_style_outline_width(l, selected ? 2 : 0, 0);
++    lv_obj_set_style_outline_pad(l, 3, 0);
++    lv_obj_set_style_radius(l, 4, 0);
++    lv_obj_align(l, align, x, y);
++    return l;
++}
++
++static void length_str(const RecInfo &r, char *out, size_t n) {
++    unsigned long s = r.bytes > 44 ? (r.bytes - 44) / (REC_SAMPLE_RATE * 2) : 0;
++    snprintf(out, n, "%lu:%02lu", s / 60, s % 60);
++}
++
++static void draw() {
++    lv_obj_clean(scr);
++    char buf[64], len[16];
++    text(detail ? "Recording" : "Recordings", LV_ALIGN_TOP_LEFT, 12, 10, theme_fg(), false);
++    text("Back", LV_ALIGN_TOP_RIGHT, -12, 10, theme_fg(), detail ? d_sel == 0 : sel == 0);
++
++    if (detail) {
++        const RecInfo &r = recs[cur];
++        char date[32] = "unknown";
++        if (r.epoch) {
++            time_t t = r.epoch;
++            struct tm tm;
++            gmtime_r(&t, &tm);
++            strftime(date, sizeof(date), "%d %b %Y  %H:%M", &tm);
++        }
++        length_str(r, len, sizeof(len));
++        snprintf(buf, sizeof(buf), "Recording #%u", r.idx);
++        text(buf, LV_ALIGN_TOP_LEFT, 12, 40, theme_fg(), false);
++        snprintf(buf, sizeof(buf), "Date: %s", date);
++        text(buf, LV_ALIGN_TOP_LEFT, 12, 62, theme_dim(), false);
++        snprintf(buf, sizeof(buf), "Length: %s", len);
++        text(buf, LV_ALIGN_TOP_LEFT, 12, 84, theme_dim(), false);
++        snprintf(buf, sizeof(buf), "Size: %lu KB", (r.bytes + 1023) / 1024);
++        text(buf, LV_ALIGN_TOP_LEFT, 12, 106, theme_dim(), false);
++        text(confirm ? "Press again to delete" : "Delete", LV_ALIGN_BOTTOM_MID, 0, -12,
++             lv_color_hex(0xFF4040), d_sel == 1);
++        return;
++    }
++
++    if (n_rec == 0) {
++        text(storage_ext_ready() ? "No recordings yet" : "External flash not found",
++             LV_ALIGN_CENTER, 0, 0, theme_dim(), false);
++        return;
++    }
++    int first = sel > ROWS ? sel - ROWS : 0;
++    for (int i = first; i < n_rec && i < first + ROWS; i++) {
++        length_str(recs[i], len, sizeof(len));
++        snprintf(buf, sizeof(buf), "Recording #%u     %s", recs[i].idx, len);
++        text(buf, LV_ALIGN_TOP_LEFT, 20, 42 + (i - first) * 30, theme_fg(), sel == i + 1);
++    }
++}
++
++static void close_list() {
++    lv_group_t *g = lv_group_get_default();
++    lv_group_remove_all_objs(g);
++    lv_group_add_obj(g, prev_scr);
++    lv_group_focus_obj(prev_scr);
++    lv_screen_load(prev_scr);
++    lv_obj_delete_async(scr);
++}
++
++static void key_ev(lv_event_t *e) {
++    uint32_t k = lv_event_get_key(e);
++    bool prev = k == LV_KEY_LEFT || k == LV_KEY_UP;
++    bool next = k == LV_KEY_RIGHT || k == LV_KEY_DOWN;
++
++    if (detail) {
++        if (prev) { d_sel = 0; confirm = false; }
++        else if (next) d_sel = 1;
++        else if (k == LV_KEY_ENTER) {
++            if (d_sel == 0) detail = false;
++            else if (!confirm) confirm = true;
++            else {
++                recFS.remove(String("/") + recs[cur].file);
++                scan();
++                if (sel > n_rec) sel = n_rec;
++                detail = false;
++            }
++        }
++    } else {
++        if (prev && sel > 0) sel--;
++        else if (next && sel < n_rec) sel++;
++        else if (k == LV_KEY_ENTER) {
++            if (sel == 0) { close_list(); return; }
++            cur = sel - 1;
++            detail = true;
++            confirm = false;
++            d_sel = 0;
++        }
++    }
++    draw();
++}
++
++void rec_list_open() {
++    prev_scr = lv_screen_active();
++    scan();
++    sel = n_rec ? 1 : 0;
++    detail = false;
++
++    scr = lv_obj_create(nullptr);
++    lv_obj_set_style_bg_color(scr, theme_bg(), 0);
++    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
++    lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLL_WITH_ARROW);
++    draw();
++    lv_obj_add_event_cb(scr, key_ev, LV_EVENT_KEY, nullptr);
++
++    lv_group_t *g = lv_group_get_default();
++    lv_group_remove_all_objs(g);
++    lv_group_add_obj(g, scr);
++    lv_group_focus_obj(scr);
++    lv_screen_load(scr);
++}
+diff --git a/src/rec_list_ui.h b/src/rec_list_ui.h
+new file mode 100644
+index 0000000..0450c2b
+--- /dev/null
++++ b/src/rec_list_ui.h
+@@ -0,0 +1,5 @@
++#pragma once
++
++// Settings > Recordings: list of saved recordings, details and delete.
++// Returns to the screen it was opened from.
++void rec_list_open();
+diff --git a/src/recorder_ui.cpp b/src/recorder_ui.cpp
+index ef1152d..cfe2f0f 100644
+--- a/src/recorder_ui.cpp
++++ b/src/recorder_ui.cpp
+@@ -9,13 +9,7 @@ static uint32_t elapsed_ms = 0;
+ static uint32_t last_tick = 0;
+ static void (*back_cb)() = nullptr;
+ static lv_obj_t *lbl_main = nullptr;
+-
+-// ---- weak backend stubs (replace later) ----
+-__attribute__((weak)) void rec_start()   { printf("rec_start\n"); }
+-__attribute__((weak)) void rec_pause()   { printf("rec_pause\n"); }
+-__attribute__((weak)) void rec_resume()  { printf("rec_resume\n"); }
+-__attribute__((weak)) void rec_save()    { printf("rec_save %lu ms\n", (unsigned long)elapsed_ms); }
+-__attribute__((weak)) void rec_discard() { printf("rec_discard\n"); }
++static lv_timer_t *timer = nullptr;
+ 
+ // ---- UI state ----
+ static void refresh() {
+@@ -37,6 +31,7 @@ static void reset() {
+ 
+ static void tick_cb(lv_timer_t *) {
+     uint32_t now = lv_tick_get();
++    if (state != REC_IDLE && !rec_is_active()) { reset(); return; }   // flash got full
+     if (state == REC_RECORDING) {
+         elapsed_ms += now - last_tick;
+         refresh();
+@@ -47,7 +42,7 @@ static void tick_cb(lv_timer_t *) {
+ // ---- events ----
+ static void main_cb(lv_event_t *) {
+     last_tick = lv_tick_get();
+-    if (state == REC_IDLE)           { rec_start();  state = REC_RECORDING; }
++    if (state == REC_IDLE)           { if (!rec_start()) { lv_label_set_text(lbl_main, "error"); return; } state = REC_RECORDING; }
+     else if (state == REC_RECORDING) { rec_pause();  state = REC_PAUSED; }
+     else                             { rec_resume(); state = REC_RECORDING; }
+     refresh();
+@@ -59,13 +54,13 @@ static void discard_cb(lv_event_t *) {
+ }
+ 
+ static void save_cb(lv_event_t *) {
+-    if (state != REC_IDLE && elapsed_ms > 0) rec_save();
++    if (state != REC_IDLE) rec_save();
+     reset();
+ }
+ 
+ static void back_btn_cb(lv_event_t *) {
+     // leaving mid-recording saves it so nothing is lost
+-    if (state != REC_IDLE && elapsed_ms > 0) rec_save();
++    if (state != REC_IDLE) rec_save();
+     reset();
+     if (back_cb) back_cb();
+ }
+@@ -94,7 +89,8 @@ static lv_obj_t *make_circle(lv_obj_t *parent, int size, const char *text,
+ 
+ lv_obj_t *recorder_ui_create(void (*on_back)()) {
+     back_cb = on_back;
+-    reset();
++    state = REC_IDLE;      // the old label is gone, so no refresh() here
++    elapsed_ms = 0;
+ 
+     lv_obj_t *scr = lv_obj_create(nullptr);
+     lv_obj_set_style_bg_color(scr, theme_bg(), 0);
+@@ -142,7 +138,8 @@ lv_obj_t *recorder_ui_create(void (*on_back)()) {
+     }
+ 
+     last_tick = lv_tick_get();
+-    lv_timer_create(tick_cb, 200, nullptr);
++    timer = lv_timer_create(tick_cb, 200, nullptr);
++    lv_obj_add_event_cb(scr, [](lv_event_t *) { lv_timer_delete(timer); }, LV_EVENT_DELETE, nullptr);
+     refresh();
+     return scr;
+ }
+diff --git a/src/recorder_ui.h b/src/recorder_ui.h
+index b538522..3d83c4d 100644
+--- a/src/recorder_ui.h
++++ b/src/recorder_ui.h
+@@ -5,10 +5,11 @@
+ // Returns the screen; load it with lv_screen_load(...).
+ lv_obj_t *recorder_ui_create(void (*on_back)());
+ 
+-// Backend hooks (weak stubs in recorder_ui.cpp). Override them later
+-// with your I2S mic + LittleFS code, no UI changes needed.
+-void rec_start();
++// Audio backend (rec_audio.cpp)
++bool rec_start();
+ void rec_pause();
+ void rec_resume();
+ void rec_save();
+ void rec_discard();
++bool rec_is_active();
++void rec_poll();    // call from loop()
+diff --git a/src/rtc_soft.cpp b/src/rtc_soft.cpp
+index c3af0c8..92e76b0 100644
+--- a/src/rtc_soft.cpp
++++ b/src/rtc_soft.cpp
+@@ -55,6 +55,7 @@ void rtc_set(int hour, int minute) {
+     rtc_set_epoch(day * 86400UL + (uint32_t)hour * 3600 + (uint32_t)minute * 60);
+ }
+ 
++unsigned long rtc_epoch() { return now_epoch(); }
+ int rtc_hour()    { return (now_epoch() % 86400) / 3600; }
+ int rtc_minute()  { return (now_epoch() % 3600) / 60; }
+ int rtc_weekday() { return (int)((now_epoch() / 86400 + 4) % 7); }   // 1970-01-01 was a Thursday
+diff --git a/src/rtc_soft.h b/src/rtc_soft.h
+index 3df20ff..b65b50f 100644
+--- a/src/rtc_soft.h
++++ b/src/rtc_soft.h
+@@ -4,6 +4,7 @@
+ // power-off; the editor app sets the real date and time every time it connects.
+ void rtc_set(int hour, int minute);        // keeps the date, seconds restart at 0
+ void rtc_set_epoch(unsigned long local);   // local time as seconds since 1970-01-01
++unsigned long rtc_epoch();                 // now, local seconds since 1970
+ int rtc_hour();
+ int rtc_minute();
+ int rtc_weekday();   // 0 = Sunday
+diff --git a/src/settings_ui.cpp b/src/settings_ui.cpp
+index 80219b9..6db6810 100644
+--- a/src/settings_ui.cpp
++++ b/src/settings_ui.cpp
+@@ -4,6 +4,7 @@
+ #include "app_config.h"
+ #include "menu_ui.h"
+ #include "ble_sync.h"
++#include "rec_list_ui.h"
+ 
+ #define ACCENT lv_color_hex(0x00C8FF)
+ 
+@@ -18,7 +19,7 @@ static void (*back_cb)() = nullptr;
+ 
+ static lv_obj_t *scr, *title, *b_back, *l_back;
+ static lv_obj_t *c_list, *c_clock, *c_theme;
+-static lv_obj_t *row_box[2][3], *row_lbl[2][3];   // [0] = list rows (Clock, Themes, Bluetooth), [1] = theme rows
++static lv_obj_t *row_box[2][4], *row_lbl[2][4];   // [0] = list rows (Clock, Themes, Bluetooth, Recordings), [1] = theme rows
+ static lv_obj_t *tick[2];                         // check marks next to Dark / Light
+ static lv_obj_t *box_h, *box_m, *l_h, *l_m, *l_cap, *l_colon, *l_hint;
+ 
+@@ -54,7 +55,7 @@ static void refresh() {
+     lv_obj_set_style_outline_width(b_back, sel == 0 ? 2 : 0, 0);
+ 
+     for (int r = 0; r < 2; r++) {
+-        for (int i = 0; i < 3; i++) {
++        for (int i = 0; i < 4; i++) {
+             if (row_box[r][i]) style_row(row_box[r][i], row_lbl[r][i], sel == i + 1);
+         }
+     }
+@@ -68,6 +69,7 @@ static void refresh() {
+     lv_label_set_text_fmt(l_m, "%02d", min_v);
+     style_box(box_h, l_h, sel == 1, editing && sel == 1);
+     style_box(box_m, l_m, sel == 2, editing && sel == 2);
++    show(l_hint, page != P_LIST);   // the list page needs the room
+     lv_label_set_text(l_hint, page == P_CLOCK ? (editing ? "W / S = change     Space = set"
+                                                          : "A / D = pick     Space = edit")
+                                               : "W / S = move     Space = select");
+@@ -100,13 +102,14 @@ static void key_ev(lv_event_t *e) {
+         }
+     } else {
+         if (k == LV_KEY_UP || k == LV_KEY_LEFT) { if (sel > 0) sel--; }
+-        else if (k == LV_KEY_DOWN || k == LV_KEY_RIGHT) { if (sel < (page == P_LIST ? 3 : 2)) sel++; }
++        else if (k == LV_KEY_DOWN || k == LV_KEY_RIGHT) { if (sel < (page == P_LIST ? 4 : 2)) sel++; }
+         else if (k == LV_KEY_ENTER) {
+             if (page == P_LIST) {
+                 if (sel == 0) { if (back_cb) back_cb(); return; }
+                 if (sel == 1) { page = P_CLOCK; sel = 1; hour_v = rtc_hour(); min_v = rtc_minute(); editing = false; }
+                 else if (sel == 2) { page = P_THEME; sel = g_cfg.theme ? 2 : 1; }
+-                else ble_sync_set_enabled(!ble_sync_enabled());   // Bluetooth on/off
++                else if (sel == 3) ble_sync_set_enabled(!ble_sync_enabled());   // Bluetooth on/off
++                else { rec_list_open(); return; }
+             } else {   // themes
+                 if (sel == 0) { page = P_LIST; sel = 2; }
+                 else {
+@@ -133,8 +136,8 @@ static lv_obj_t *make_container(lv_obj_t *parent) {
+ 
+ static void make_row(lv_obj_t *parent, int idx, int r, const char *text) {
+     lv_obj_t *b = lv_obj_create(parent);
+-    lv_obj_set_size(b, 220, 30);
+-    lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 2 + idx * 36);
++    lv_obj_set_size(b, 220, 26);
++    lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 2 + idx * 31);
+     lv_obj_set_style_radius(b, 12, 0);
+     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+     lv_obj_set_style_border_width(b, 0, 0);
+@@ -201,6 +204,7 @@ lv_obj_t *settings_ui_create(void (*on_back)()) {
+     make_row(c_list, 0, 0, "Clock");
+     make_row(c_list, 1, 0, "Themes");
+     make_row(c_list, 2, 0, "Bluetooth");
++    make_row(c_list, 3, 0, "Recordings");
+ 
+     // page 2: set the time
+     c_clock = make_container(scr);
+diff --git a/src/storage.cpp b/src/storage.cpp
+index 0df2734..2f83a28 100644
+--- a/src/storage.cpp
++++ b/src/storage.cpp
+@@ -1,5 +1,6 @@
+ #include "storage.h"
+ #include "pins.h"
++#include "rtc_soft.h"
+ #include <string.h>
+ #include <stdio.h>
+ 
+@@ -216,7 +217,7 @@ void storage_rec_repair() {
+ bool RecWriter::begin() {
+     if (!ext_ok) return false;
+     if (recFS.totalBytes() < recFS.usedBytes() + REC_MIN_FREE_BYTES) return false;
+-    snprintf(_path, sizeof(_path), "/rec_%04u.wav", (unsigned)next_rec_index());
++    snprintf(_path, sizeof(_path), "/rec_%04u_%lu.wav", (unsigned)next_rec_index(), rtc_epoch());   // time is kept in the name
+     _f = recFS.open(_path, "w");
+     if (!_f) return false;
+     WavHeader h; wav_fill(h, 0);
+diff --git a/src/storage.h b/src/storage.h
+index a7f2443..de0a87f 100644
+--- a/src/storage.h
++++ b/src/storage.h
+@@ -55,13 +55,14 @@ class RecWriter {
+ public:
+     bool     begin();                          // opens the next /rec_NNNN.wav
+     size_t   write(const uint8_t *d, size_t n);
++    void     flush() { if (_f) _f.flush(); }
+     bool     end();                            // finalises the WAV header and closes
+     void     abort();                          // closes and deletes the file
+     uint32_t seconds() const { return _bytes / (REC_SAMPLE_RATE * 2); }
+     const char *path() const { return _path; }
+ private:
+     File     _f;
+-    char     _path[24] = {0};
++    char     _path[40] = {0};
+     uint32_t _bytes = 0;
+ };
+ 

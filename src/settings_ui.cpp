@@ -4,6 +4,7 @@
 #include "app_config.h"
 #include "menu_ui.h"
 #include "ble_sync.h"
+#include "rec_list_ui.h"
 
 #define ACCENT lv_color_hex(0x00C8FF)
 
@@ -18,7 +19,7 @@ static void (*back_cb)() = nullptr;
 
 static lv_obj_t *scr, *title, *b_back, *l_back;
 static lv_obj_t *c_list, *c_clock, *c_theme;
-static lv_obj_t *row_box[2][3], *row_lbl[2][3];   // [0] = list rows (Clock, Themes, Bluetooth), [1] = theme rows
+static lv_obj_t *row_box[2][4], *row_lbl[2][4];   // [0] = list rows (Clock, Themes, Bluetooth, Recordings), [1] = theme rows
 static lv_obj_t *tick[2];                         // check marks next to Dark / Light
 static lv_obj_t *box_h, *box_m, *l_h, *l_m, *l_cap, *l_colon, *l_hint;
 
@@ -54,7 +55,7 @@ static void refresh() {
     lv_obj_set_style_outline_width(b_back, sel == 0 ? 2 : 0, 0);
 
     for (int r = 0; r < 2; r++) {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             if (row_box[r][i]) style_row(row_box[r][i], row_lbl[r][i], sel == i + 1);
         }
     }
@@ -68,6 +69,7 @@ static void refresh() {
     lv_label_set_text_fmt(l_m, "%02d", min_v);
     style_box(box_h, l_h, sel == 1, editing && sel == 1);
     style_box(box_m, l_m, sel == 2, editing && sel == 2);
+    show(l_hint, page != P_LIST);   // the list page needs the room
     lv_label_set_text(l_hint, page == P_CLOCK ? (editing ? "W / S = change     Space = set"
                                                          : "A / D = pick     Space = edit")
                                               : "W / S = move     Space = select");
@@ -100,13 +102,14 @@ static void key_ev(lv_event_t *e) {
         }
     } else {
         if (k == LV_KEY_UP || k == LV_KEY_LEFT) { if (sel > 0) sel--; }
-        else if (k == LV_KEY_DOWN || k == LV_KEY_RIGHT) { if (sel < (page == P_LIST ? 3 : 2)) sel++; }
+        else if (k == LV_KEY_DOWN || k == LV_KEY_RIGHT) { if (sel < (page == P_LIST ? 4 : 2)) sel++; }
         else if (k == LV_KEY_ENTER) {
             if (page == P_LIST) {
                 if (sel == 0) { if (back_cb) back_cb(); return; }
                 if (sel == 1) { page = P_CLOCK; sel = 1; hour_v = rtc_hour(); min_v = rtc_minute(); editing = false; }
                 else if (sel == 2) { page = P_THEME; sel = g_cfg.theme ? 2 : 1; }
-                else ble_sync_set_enabled(!ble_sync_enabled());   // Bluetooth on/off
+                else if (sel == 3) ble_sync_set_enabled(!ble_sync_enabled());   // Bluetooth on/off
+                else { rec_list_open(); return; }
             } else {   // themes
                 if (sel == 0) { page = P_LIST; sel = 2; }
                 else {
@@ -133,8 +136,8 @@ static lv_obj_t *make_container(lv_obj_t *parent) {
 
 static void make_row(lv_obj_t *parent, int idx, int r, const char *text) {
     lv_obj_t *b = lv_obj_create(parent);
-    lv_obj_set_size(b, 220, 30);
-    lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 2 + idx * 36);
+    lv_obj_set_size(b, 220, 26);
+    lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 2 + idx * 31);
     lv_obj_set_style_radius(b, 12, 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(b, 0, 0);
@@ -201,6 +204,7 @@ lv_obj_t *settings_ui_create(void (*on_back)()) {
     make_row(c_list, 0, 0, "Clock");
     make_row(c_list, 1, 0, "Themes");
     make_row(c_list, 2, 0, "Bluetooth");
+    make_row(c_list, 3, 0, "Recordings");
 
     // page 2: set the time
     c_clock = make_container(scr);

@@ -1,5 +1,5 @@
 #include "app_config.h"
-#include <LittleFS.h>
+#include "storage.h"
 
 AppConfig g_cfg;
 static AppConfig tmp;   // scratch copy, static because AppConfig is too big for the task stack
@@ -17,6 +17,79 @@ static void fill(IdList &l, JsonArrayConst a) {
         if (!s || !*s) continue;
         strlcpy(l.id[l.n], s, sizeof(l.id[0]));
         l.n++;
+    }
+}
+
+// one installed app <-> one JSON object
+static void add_custom(AppConfig &cfg, JsonObjectConst a) {
+    if (cfg.n_custom >= CFG_MAX_CUSTOM) return;
+    const char *id = a["id"].as<const char *>();
+    const char *nm = a["name"].as<const char *>();
+    if (!id || !*id || !nm || !*nm) return;
+    CustomApp &c = cfg.custom[cfg.n_custom++];
+    memset(&c, 0, sizeof(c));
+    strlcpy(c.id, id, sizeof(c.id));
+    strlcpy(c.name, nm, sizeof(c.name));
+    for (JsonVariantConst v : a["items"].as<JsonArrayConst>()) {
+        if (c.n >= CFG_MAX_LINES) break;
+        const char *s = v.as<const char *>();
+        if (s) strlcpy(c.line[c.n++], s, sizeof(c.line[0]));
+    }
+}
+
+static void custom_to_json(const CustomApp &c, JsonObject o) {
+    o["id"] = c.id;
+    o["name"] = c.name;
+    JsonArray items = o["items"].to<JsonArray>();
+    for (int j = 0; j < c.n; j++) items.add(c.line[j]);
+}
+
+static String app_file(const char *id) {
+    String s = id;
+    s.replace("/", "_");
+    return s + ".json";
+}
+
+// Installed apps live on the external flash: /apps/<id>.json
+static bool save_apps() {
+    bool ok = true;
+    for (int i = 0; i < g_cfg.n_custom; i++) {
+        JsonDocument doc;
+        custom_to_json(g_cfg.custom[i], doc.to<JsonObject>());
+        String out;
+        serializeJson(doc, out);
+        String path = "/apps/" + app_file(g_cfg.custom[i].id);
+        if (!storage_write_atomic(dataFS, path.c_str(), out.c_str(), out.length())) ok = false;
+    }
+    // delete apps that were uninstalled (rescan after each delete)
+    bool removed = true;
+    while (removed) {
+        removed = false;
+        File dir = dataFS.open("/apps");
+        if (!dir) break;
+        for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+            String name = f.name();
+            name = name.substring(name.lastIndexOf('/') + 1);
+            bool keep = false;
+            for (int i = 0; i < g_cfg.n_custom; i++)
+                if (name == app_file(g_cfg.custom[i].id)) keep = true;
+            if (!keep) {
+                f.close();
+                removed = dataFS.remove("/apps/" + name);
+                break;
+            }
+        }
+    }
+    return ok;
+}
+
+static void load_apps() {
+    File dir = dataFS.open("/apps");
+    if (!dir) return;
+    for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+        if (!String(f.name()).endsWith(".json")) continue;
+        JsonDocument doc;
+        if (!deserializeJson(doc, f)) add_custom(g_cfg, doc.as<JsonObjectConst>());
     }
 }
 
@@ -39,20 +112,7 @@ static bool parse(const char *json, AppConfig &out) {
         tmp.n_names++;
     }
 
-    for (JsonObjectConst a : doc["custom"].as<JsonArrayConst>()) {
-        if (tmp.n_custom >= CFG_MAX_CUSTOM) break;
-        const char *id = a["id"].as<const char *>();
-        const char *nm = a["name"].as<const char *>();
-        if (!id || !*id || !nm || !*nm) continue;
-        CustomApp &c = tmp.custom[tmp.n_custom++];
-        strlcpy(c.id, id, sizeof(c.id));
-        strlcpy(c.name, nm, sizeof(c.name));
-        for (JsonVariantConst v : a["items"].as<JsonArrayConst>()) {
-            if (c.n >= CFG_MAX_LINES) break;
-            const char *s = v.as<const char *>();
-            if (s) strlcpy(c.line[c.n++], s, sizeof(c.line[0]));
-        }
-    }
+    for (JsonObjectConst a : doc["custom"].as<JsonArrayConst>()) add_custom(tmp, a);
 
     const char *th = doc["theme"] | "dark";
     tmp.theme = strcmp(th, "light") == 0 ? 1 : 0;
@@ -74,36 +134,33 @@ void config_to_doc(JsonDocument &doc) {
     for (int i = 0; i < g_cfg.n_names; i++) names[g_cfg.names[i].id] = g_cfg.names[i].name;
 
     JsonArray custom = doc["custom"].to<JsonArray>();
-    for (int i = 0; i < g_cfg.n_custom; i++) {
-        const CustomApp &c = g_cfg.custom[i];
-        JsonObject o = custom.add<JsonObject>();
-        o["id"] = c.id;
-        o["name"] = c.name;
-        JsonArray items = o["items"].to<JsonArray>();
-        for (int j = 0; j < c.n; j++) items.add(c.line[j]);
-    }
+    for (int i = 0; i < g_cfg.n_custom; i++) custom_to_json(g_cfg.custom[i], custom.add<JsonObject>());
     doc["theme"] = g_cfg.theme ? "light" : "dark";
 }
 
 bool config_save() {
     JsonDocument doc;
     config_to_doc(doc);
-    File f = LittleFS.open("/config.json", "w");
-    if (!f) return false;
-    serializeJson(doc, f);
-    f.close();
-    return true;
+    // apps go to the external flash; if that is not available they stay in config.json
+    if (storage_ext_ready() && save_apps()) doc.remove("custom");
+    String out;
+    serializeJson(doc, out);
+    return storage_write_atomic(sysFS(), "/config.json", out.c_str(), out.length());
 }
 
 void config_load() {
-    LittleFS.begin(true);   // true = format on first use
-    File f = LittleFS.open("/config.json", "r");
+    bool loaded = false;
+    File f = sysFS().open("/config.json", "r");
     if (f) {
         String s = f.readString();
         f.close();
-        if (parse(s.c_str(), g_cfg)) return;
+        loaded = parse(s.c_str(), g_cfg);
     }
-    parse(DEFAULT_JSON, g_cfg);
+    if (!loaded) parse(DEFAULT_JSON, g_cfg);
+
+    if (!storage_ext_ready()) return;
+    if (g_cfg.n_custom > 0) config_save();   // move apps saved by older firmware
+    else load_apps();
 }
 
 bool config_apply_json(const char *json) {
