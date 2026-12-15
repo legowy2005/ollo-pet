@@ -1,0 +1,184 @@
+diff --git a/src/ble_sync.cpp b/src/ble_sync.cpp
+index 087070c..40d1ef6 100644
+--- a/src/ble_sync.cpp
++++ b/src/ble_sync.cpp
+@@ -18,6 +18,12 @@ static NimBLECharacteristic *tx = nullptr;
+ static volatile bool connected = false;
+ static volatile uint16_t chunk = 20;     // notify payload size = MTU - 3
+ static bool ble_on = false;              // is the radio running right now?
++static bool ble_temp = false;            // switched on only for a Sync (not saved), goes off again afterwards
++static bool sync_wanted = false;         // Sync was chosen before the app was connected
++static uint32_t off_at = 0;              // millis() when the temporary Bluetooth goes off, 0 = not planned
++
++static void ble_start();
++static void ble_stop();
+ 
+ // BLE callbacks run on the NimBLE task. They only fill this buffer; ble_sync_poll() does the real work.
+ static std::mutex mtx;
+@@ -176,6 +182,10 @@ static void start_file(const String &arg) {
+ // "END 5" = finished, "FAIL"
+ static void show_progress(const String &arg) {
+     String s;
++    if (arg.startsWith("END ") || arg == "FAIL") {
++        sync_wanted = false;
++        if (ble_temp) off_at = millis() + 1500;   // after the reply below has been sent
++    }
+     if (arg.startsWith("END ")) {
+         s = arg.substring(4) == "0" ? String("Already up to date") : "Done! " + arg.substring(4) + " files synced";
+         if (arg.substring(4) != "0") menu_ui_sync_bar(100);
+@@ -193,14 +203,26 @@ static void show_progress(const String &arg) {
+ }
+ 
+ const char *ble_sync_request_files() {
+-    if (!ble_on) return "Turn on Bluetooth in Settings";
+-    if (!connected) return "Press CONNECT in the app first";
+     sync_base = sync_total = 0;
+     menu_ui_sync_bar(0);
++    if (!ble_on) {
++        ble_start();      // not saved: the Bluetooth choice in Settings stays as it was
++        ble_temp = true;
++    }
++    off_at = 0;
++    sync_wanted = !connected;
++    if (!connected) return "Waiting for the app to connect...";   // it is told as soon as it asks for the state
+     send_line("{\"ev\":\"sync\"}");
+     return "Waiting for the app...";
+ }
+ 
++void ble_sync_leave() {
++    sync_wanted = false;
++    off_at = 0;
++    if (ble_temp && ble_on) ble_stop();
++    ble_temp = false;
++}
++
+ static bool load_pref() {
+     Preferences p;
+     p.begin("ollo", false);
+@@ -266,6 +288,7 @@ bool ble_sync_enabled() {
+ }
+ 
+ void ble_sync_set_enabled(bool on) {
++    ble_temp = false;   // an explicit choice in Settings wins
+     if (on == ble_on) return;
+     save_pref(on);
+     if (on) ble_start();
+@@ -274,6 +297,12 @@ void ble_sync_set_enabled(bool on) {
+ 
+ void ble_sync_poll() {
+     if (!ble_on) return;
++    if (off_at && !x_left && (int32_t)(millis() - off_at) >= 0) {   // sync finished: Bluetooth was only on for it
++        off_at = 0;
++        ble_temp = false;
++        ble_stop();
++        return;
++    }
+     if (x_left) {
+         if (connected) { xfer_pump(); return; }
+         xfer_stop();
+@@ -289,6 +318,10 @@ void ble_sync_poll() {
+ 
+     if (line == "GET") {
+         send_state();
++        if (sync_wanted) {   // the app is up and listening now, tell it Sync was chosen
++            sync_wanted = false;
++            send_line("{\"ev\":\"sync\"}");
++        }
+     } else if (line.startsWith("TIME ")) {
+         rtc_set_epoch(strtoul(line.c_str() + 5, nullptr, 10));   // local time, seconds since 1970
+         send_line("{\"ok\":true}");
+diff --git a/src/ble_sync.h b/src/ble_sync.h
+index 7974827..f404e4c 100644
+--- a/src/ble_sync.h
++++ b/src/ble_sync.h
+@@ -20,5 +20,9 @@ void ble_sync_poll();   // call from loop(): LVGL is not thread-safe, so BLE onl
+ bool ble_sync_enabled();
+ void ble_sync_set_enabled(bool on);
+ 
+-// Ask the connected app to sync files. Returns the text to show on screen.
++// Ask the app to sync files. Switches Bluetooth on if it is off (only until the sync is over).
++// Returns the text to show on screen.
+ const char *ble_sync_request_files();
++
++// The Sync screen was closed: if Bluetooth was only on for the sync, switch it off.
++void ble_sync_leave();
+diff --git a/src/menu_ui.cpp b/src/menu_ui.cpp
+index 35ea87f..00f634f 100644
+--- a/src/menu_ui.cpp
++++ b/src/menu_ui.cpp
+@@ -334,7 +334,7 @@ static void open_sync() {
+     lv_obj_set_style_bg_color(sync_bar, theme_box(), 0);
+     lv_obj_set_style_bg_color(sync_bar, lv_color_hex(0x00C8FF), LV_PART_INDICATOR);
+     lv_obj_align(sync_bar, LV_ALIGN_CENTER, 0, 40);
+-    lv_obj_add_event_cb(scr, [](lv_event_t *) { sync_lbl = nullptr; sync_bar = nullptr; }, LV_EVENT_DELETE, nullptr);
++    lv_obj_add_event_cb(scr, [](lv_event_t *) { sync_lbl = nullptr; sync_bar = nullptr; ble_sync_leave(); }, LV_EVENT_DELETE, nullptr);
+ 
+     lv_obj_add_event_cb(scr, sync_key_ev, LV_EVENT_KEY, nullptr);
+     focus_screen(scr);
+diff --git a/src/pins.h b/src/pins.h
+index 9784e12..5105fa8 100644
+--- a/src/pins.h
++++ b/src/pins.h
+@@ -32,6 +32,10 @@
+ #define PIN_MIC_SD     37
+ #define PIN_MIC_SCK    45
+ #define PIN_MIC_WS     48
++// GPIO48 is also the data pin of the RGB LED on the ESP32-S3-DevKitC-1 (v1.0). The mic clock makes the LED
++// flicker and it lights up when recording stops. 1 = rec_audio.cpp sends the LED a "black" after every recording.
++// Moving PIN_MIC_WS to a free GPIO fixes it for good, then set this to 0.
++#define MIC_WS_SHARES_RGB_LED 1
+ 
+ // ---------- Rotary encoder (not wired yet) ----------
+ // Set to 0 to switch the encoder code off completely.
+diff --git a/src/rec_audio.cpp b/src/rec_audio.cpp
+index 3ffbcd4..3298974 100644
+--- a/src/rec_audio.cpp
++++ b/src/rec_audio.cpp
+@@ -1,6 +1,9 @@
+ // INMP441 microphone -> WAV file on the external flash.
+ #include <Arduino.h>
+ #include <driver/i2s.h>
++#include <esp_rom_gpio.h>
++#include <soc/gpio_sig_map.h>
++#include <soc/gpio_struct.h>
+ #include "recorder_ui.h"
+ #include "storage.h"
+ #include "pins.h"
+@@ -35,9 +38,37 @@ static bool mic_start() {
+     return true;
+ }
+ 
++#if MIC_WS_SHARES_RGB_LED
++static_assert(PIN_MIC_WS >= 32 && PIN_MIC_WS < 49, "led_off() writes the GPIO32+ register");
++// The mic clock leaves the RGB LED (a WS2812 on this pin) with half-read colour data and it lights up.
++// One frame of 24 zero bits is "black". A 0 bit = pin high for 0.3 us out of 1.25 us.
++static void led_off() {
++    const uint32_t bit = 1u << (PIN_MIC_WS - 32);
++    const uint32_t mhz = getCpuFrequencyMhz();
++    const uint32_t t_high = mhz * 30 / 100, t_bit = mhz * 125 / 100;
++    esp_rom_gpio_connect_out_signal(PIN_MIC_WS, SIG_GPIO_OUT_IDX, false, false);   // I2S lets go of the pin
++    pinMode(PIN_MIC_WS, OUTPUT);
++    GPIO.out1_w1tc.val = bit;
++    delayMicroseconds(300);   // a long low = the LED starts a new frame
++    noInterrupts();
++    for (int i = 0; i < 24; i++) {
++        uint32_t t = ESP.getCycleCount();
++        GPIO.out1_w1ts.val = bit;
++        while (ESP.getCycleCount() - t < t_high) {}
++        GPIO.out1_w1tc.val = bit;
++        while (ESP.getCycleCount() - t < t_bit) {}
++    }
++    interrupts();
++    delayMicroseconds(300);   // latch: the LED shows black
++}
++#endif
++
+ static void stop() {
+     active = false;
+     i2s_driver_uninstall(MIC_PORT);
++#if MIC_WS_SHARES_RGB_LED
++    led_off();
++#endif
+ }
+ 
+ bool rec_start() {

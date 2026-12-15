@@ -18,6 +18,9 @@ void menu_ui_apply_theme();
 // Text on the Sync screen (ignored if it is not open).
 void menu_ui_sync_status(const char *text);
 
+// Progress bar on the Sync screen, 0..100 (ignored if it is not open).
+void menu_ui_sync_bar(int percent);
+
 // App catalog (every app the firmware knows about). Used by ble_sync.
 int menu_ui_app_count();
 const char *menu_ui_app_id(int i);

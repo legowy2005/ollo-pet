@@ -1,0 +1,138 @@
+diff --git a/src/ble_sync.cpp b/src/ble_sync.cpp
+index ec2e9d5..087070c 100644
+--- a/src/ble_sync.cpp
++++ b/src/ble_sync.cpp
+@@ -95,6 +95,14 @@ static File xf;                  // file being sent
+ static uint32_t x_left = 0;
+ static uint8_t x_buf[180];
+ static size_t x_len = 0;         // bytes read but not accepted by the radio yet
++static uint32_t x_size = 0;      // size of the file being sent
++static uint32_t sync_base = 0;   // bytes of all files finished before this one (told by the app)
++static uint32_t sync_total = 0;  // bytes of the whole sync, 0 = the app did not say
++
++// bar on the Sync screen, from what has really left the radio
++static void update_bar() {
++    if (sync_total) menu_ui_sync_bar((int)(((uint64_t)sync_base + (x_size - x_left)) * 100 / sync_total));
++}
+ 
+ static void xfer_stop() {
+     if (xf) xf.close();
+@@ -111,6 +119,11 @@ static void xfer_pump() {
+         x_left -= x_len;
+         x_len = 0;
+     }
++    static uint32_t last = 0;
++    if (millis() - last > 200 || !x_left) {   // redrawing on every chunk would slow the transfer
++        last = millis();
++        update_bar();
++    }
+     if (!x_left) xfer_stop();
+ }
+ 
+@@ -154,17 +167,27 @@ static void start_file(const String &arg) {
+     if (sp > 0 && storage_ext_ready() && path.startsWith("/") && path.indexOf("..") < 0)
+         xf = (vol == "rec" ? recFS : dataFS).open(path, "r");
+     if (!xf) { send_line("{\"ok\":false,\"err\":\"file not found\"}"); return; }
+-    x_left = xf.size();
++    x_left = x_size = xf.size();
+     send_line(String("{\"ok\":true,\"size\":") + x_left + "}");   // raw bytes follow
+     if (!x_left) xfer_stop();
+ }
+ 
+-// "1 5" = progress, "END 5" = finished, "FAIL"
++// "2 5 1000 9000" = file 2 of 5, 1000 of 9000 bytes already done (the bytes are optional),
++// "END 5" = finished, "FAIL"
+ static void show_progress(const String &arg) {
+     String s;
+-    if (arg.startsWith("END ")) s = arg.substring(4) == "0" ? String("Already up to date") : "Done! " + arg.substring(4) + " files synced";
+-    else if (arg == "FAIL") s = "Sync failed";
+-    else { s = "Syncing " + arg; s.replace(" ", " / "); s.replace("Syncing / ", "Syncing "); }
++    if (arg.startsWith("END ")) {
++        s = arg.substring(4) == "0" ? String("Already up to date") : "Done! " + arg.substring(4) + " files synced";
++        if (arg.substring(4) != "0") menu_ui_sync_bar(100);
++    } else if (arg == "FAIL") s = "Sync failed";
++    else {
++        unsigned done = 0, total = 0, base = 0, all = 0;
++        sscanf(arg.c_str(), "%u %u %u %u", &done, &total, &base, &all);
++        sync_base = base;
++        sync_total = all;
++        s = "Syncing " + String(done) + " / " + String(total);
++        if (all) menu_ui_sync_bar((int)((uint64_t)base * 100 / all));
++    }
+     menu_ui_sync_status(s.c_str());
+     send_line("{\"ok\":true}");
+ }
+@@ -172,6 +195,8 @@ static void show_progress(const String &arg) {
+ const char *ble_sync_request_files() {
+     if (!ble_on) return "Turn on Bluetooth in Settings";
+     if (!connected) return "Press CONNECT in the app first";
++    sync_base = sync_total = 0;
++    menu_ui_sync_bar(0);
+     send_line("{\"ev\":\"sync\"}");
+     return "Waiting for the app...";
+ }
+diff --git a/src/ble_sync.h b/src/ble_sync.h
+index 36a66c5..7974827 100644
+--- a/src/ble_sync.h
++++ b/src/ble_sync.h
+@@ -8,7 +8,7 @@
+ //                   {"menu":[..],"folders":{..}}\n   apply + save, reply: full state
+ //                   LS\n                        reply: {"ok":true,"files":[{v,p,s}..]}
+ //                   PULL <rec|data> <path>\n    reply: {"ok":true,"size":N}\n then N raw bytes
+-//                   SYNC <done> <total> | END <n> | FAIL\n   shown on the Sync screen
++//                   SYNC <file> <files> [<bytesDone> <bytesTotal>] | END <n> | FAIL\n   shown on the Sync screen (the bytes feed its progress bar)
+ //   device -> app   {"ev":"sync"}\n             Sync was chosen on the device
+ //                   {"ok":true,"menu":[..],"folders":{..},"apps":[{id,name,folder}..]}\n
+ //                   {"ok":false,"err":"..."}\n
+diff --git a/src/menu_ui.cpp b/src/menu_ui.cpp
+index fba67e2..35ea87f 100644
+--- a/src/menu_ui.cpp
++++ b/src/menu_ui.cpp
+@@ -296,11 +296,16 @@ static void open_custom(const CustomApp &a) {
+ 
+ // ---------- Sync: asks the app to copy the pet's files ----------
+ static lv_obj_t *sync_lbl = nullptr;
++static lv_obj_t *sync_bar = nullptr;
+ 
+ void menu_ui_sync_status(const char *text) {
+     if (sync_lbl) lv_label_set_text(sync_lbl, text);
+ }
+ 
++void menu_ui_sync_bar(int percent) {
++    if (sync_bar) lv_bar_set_value(sync_bar, constrain(percent, 0, 100), LV_ANIM_OFF);
++}
++
+ static void sync_key_ev(lv_event_t *e) {
+     if (lv_event_get_key(e) == LV_KEY_ENTER) go_back();
+ }
+@@ -321,7 +326,15 @@ static void open_sync() {
+     sync_lbl = lv_label_create(scr);
+     lv_obj_set_style_text_color(sync_lbl, theme_fg(), 0);
+     lv_obj_align(sync_lbl, LV_ALIGN_CENTER, 0, 10);
+-    lv_obj_add_event_cb(scr, [](lv_event_t *) { sync_lbl = nullptr; }, LV_EVENT_DELETE, nullptr);
++
++    sync_bar = lv_bar_create(scr);
++    lv_obj_set_size(sync_bar, 220, 10);
++    lv_bar_set_range(sync_bar, 0, 100);
++    lv_bar_set_value(sync_bar, 0, LV_ANIM_OFF);
++    lv_obj_set_style_bg_color(sync_bar, theme_box(), 0);
++    lv_obj_set_style_bg_color(sync_bar, lv_color_hex(0x00C8FF), LV_PART_INDICATOR);
++    lv_obj_align(sync_bar, LV_ALIGN_CENTER, 0, 40);
++    lv_obj_add_event_cb(scr, [](lv_event_t *) { sync_lbl = nullptr; sync_bar = nullptr; }, LV_EVENT_DELETE, nullptr);
+ 
+     lv_obj_add_event_cb(scr, sync_key_ev, LV_EVENT_KEY, nullptr);
+     focus_screen(scr);
+diff --git a/src/menu_ui.h b/src/menu_ui.h
+index 943a357..dd9bb57 100644
+--- a/src/menu_ui.h
++++ b/src/menu_ui.h
+@@ -18,6 +18,9 @@ void menu_ui_apply_theme();
+ // Text on the Sync screen (ignored if it is not open).
+ void menu_ui_sync_status(const char *text);
+ 
++// Progress bar on the Sync screen, 0..100 (ignored if it is not open).
++void menu_ui_sync_bar(int percent);
++
+ // App catalog (every app the firmware knows about). Used by ble_sync.
+ int menu_ui_app_count();
+ const char *menu_ui_app_id(int i);

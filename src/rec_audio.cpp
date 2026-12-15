@@ -1,6 +1,9 @@
 // INMP441 microphone -> WAV file on the external flash.
 #include <Arduino.h>
 #include <driver/i2s.h>
+#include <esp_rom_gpio.h>
+#include <soc/gpio_sig_map.h>
+#include <soc/gpio_struct.h>
 #include "recorder_ui.h"
 #include "storage.h"
 #include "pins.h"
@@ -35,9 +38,51 @@ static bool mic_start() {
     return true;
 }
 
+#if MIC_WS_SHARES_RGB_LED
+static_assert(PIN_MIC_WS >= 32 && PIN_MIC_WS < 49, "led_frame() writes the GPIO32+ register");
+// The mic clock leaves the RGB LED (a WS2812 on this pin) with half-read colour data and it lights up.
+// One frame of 24 zero bits is "black". A 0 bit = pin high 0.4 us, then low until 1.25 us have passed.
+// This runs from internal RAM and reads the cycle counter register directly: one cache miss on flash code
+// in the middle of a bit would stretch it into a "1" and give a random colour instead of black.
+static inline __attribute__((always_inline)) uint32_t cycles() {
+    uint32_t c;
+    __asm__ __volatile__("rsr %0, ccount" : "=a"(c));
+    return c;
+}
+
+static void IRAM_ATTR led_frame(uint32_t bit, uint32_t t_high, uint32_t t_bit) {
+    for (int i = 0; i < 24; i++) {
+        uint32_t t = cycles();
+        GPIO.out1_w1ts.val = bit;
+        while (cycles() - t < t_high) {}
+        GPIO.out1_w1tc.val = bit;
+        while (cycles() - t < t_bit) {}
+    }
+}
+
+static void led_off() {
+    const uint32_t bit = 1u << (PIN_MIC_WS - 32);
+    const uint32_t mhz = getCpuFrequencyMhz();
+    esp_rom_gpio_connect_out_signal(PIN_MIC_WS, SIG_GPIO_OUT_IDX, false, false);   // I2S lets go of the pin
+    pinMode(PIN_MIC_WS, OUTPUT);
+    for (int rep = 0; rep < 2; rep++) {   // twice, in case the first frame started in the middle of the LED's own
+        GPIO.out1_w1tc.val = bit;
+        delayMicroseconds(300);           // a long low = the LED starts a new frame
+        noInterrupts();
+        led_frame(bit, mhz * 40 / 100, mhz * 125 / 100);
+        interrupts();
+    }
+    GPIO.out1_w1tc.val = bit;
+    delayMicroseconds(300);               // latch: the LED shows black
+}
+#endif
+
 static void stop() {
     active = false;
     i2s_driver_uninstall(MIC_PORT);
+#if MIC_WS_SHARES_RGB_LED
+    led_off();
+#endif
 }
 
 bool rec_start() {

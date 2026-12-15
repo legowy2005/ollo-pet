@@ -18,6 +18,12 @@ static NimBLECharacteristic *tx = nullptr;
 static volatile bool connected = false;
 static volatile uint16_t chunk = 20;     // notify payload size = MTU - 3
 static bool ble_on = false;              // is the radio running right now?
+static bool ble_temp = false;            // switched on only for a Sync (not saved), goes off again afterwards
+static bool sync_wanted = false;         // Sync was chosen before the app was connected
+static uint32_t off_at = 0;              // millis() when the temporary Bluetooth goes off, 0 = not planned
+
+static void ble_start();
+static void ble_stop();
 
 // BLE callbacks run on the NimBLE task. They only fill this buffer; ble_sync_poll() does the real work.
 static std::mutex mtx;
@@ -95,6 +101,14 @@ static File xf;                  // file being sent
 static uint32_t x_left = 0;
 static uint8_t x_buf[180];
 static size_t x_len = 0;         // bytes read but not accepted by the radio yet
+static uint32_t x_size = 0;      // size of the file being sent
+static uint32_t sync_base = 0;   // bytes of all files finished before this one (told by the app)
+static uint32_t sync_total = 0;  // bytes of the whole sync, 0 = the app did not say
+
+// bar on the Sync screen, from what has really left the radio
+static void update_bar() {
+    if (sync_total) menu_ui_sync_bar((int)(((uint64_t)sync_base + (x_size - x_left)) * 100 / sync_total));
+}
 
 static void xfer_stop() {
     if (xf) xf.close();
@@ -110,6 +124,11 @@ static void xfer_pump() {
         if (!tx->notify(x_buf, x_len)) return;        // radio busy, retry next time
         x_left -= x_len;
         x_len = 0;
+    }
+    static uint32_t last = 0;
+    if (millis() - last > 200 || !x_left) {   // redrawing on every chunk would slow the transfer
+        last = millis();
+        update_bar();
     }
     if (!x_left) xfer_stop();
 }
@@ -154,26 +173,54 @@ static void start_file(const String &arg) {
     if (sp > 0 && storage_ext_ready() && path.startsWith("/") && path.indexOf("..") < 0)
         xf = (vol == "rec" ? recFS : dataFS).open(path, "r");
     if (!xf) { send_line("{\"ok\":false,\"err\":\"file not found\"}"); return; }
-    x_left = xf.size();
+    x_left = x_size = xf.size();
     send_line(String("{\"ok\":true,\"size\":") + x_left + "}");   // raw bytes follow
     if (!x_left) xfer_stop();
 }
 
-// "1 5" = progress, "END 5" = finished, "FAIL"
+// "2 5 1000 9000" = file 2 of 5, 1000 of 9000 bytes already done (the bytes are optional),
+// "END 5" = finished, "FAIL"
 static void show_progress(const String &arg) {
     String s;
-    if (arg.startsWith("END ")) s = arg.substring(4) == "0" ? String("Already up to date") : "Done! " + arg.substring(4) + " files synced";
-    else if (arg == "FAIL") s = "Sync failed";
-    else { s = "Syncing " + arg; s.replace(" ", " / "); s.replace("Syncing / ", "Syncing "); }
+    if (arg.startsWith("END ") || arg == "FAIL") {
+        sync_wanted = false;
+        if (ble_temp) off_at = millis() + 1500;   // after the reply below has been sent
+    }
+    if (arg.startsWith("END ")) {
+        s = arg.substring(4) == "0" ? String("Already up to date") : "Done! " + arg.substring(4) + " files synced";
+        if (arg.substring(4) != "0") menu_ui_sync_bar(100);
+    } else if (arg == "FAIL") s = "Sync failed";
+    else {
+        unsigned done = 0, total = 0, base = 0, all = 0;
+        sscanf(arg.c_str(), "%u %u %u %u", &done, &total, &base, &all);
+        sync_base = base;
+        sync_total = all;
+        s = "Syncing " + String(done) + " / " + String(total);
+        if (all) menu_ui_sync_bar((int)((uint64_t)base * 100 / all));
+    }
     menu_ui_sync_status(s.c_str());
     send_line("{\"ok\":true}");
 }
 
 const char *ble_sync_request_files() {
-    if (!ble_on) return "Turn on Bluetooth in Settings";
-    if (!connected) return "Press CONNECT in the app first";
+    sync_base = sync_total = 0;
+    menu_ui_sync_bar(0);
+    if (!ble_on) {
+        ble_start();      // not saved: the Bluetooth choice in Settings stays as it was
+        ble_temp = true;
+    }
+    off_at = 0;
+    sync_wanted = !connected;
+    if (!connected) return "Waiting for the app to connect...";   // it is told as soon as it asks for the state
     send_line("{\"ev\":\"sync\"}");
     return "Waiting for the app...";
+}
+
+void ble_sync_leave() {
+    sync_wanted = false;
+    off_at = 0;
+    if (ble_temp && ble_on) ble_stop();
+    ble_temp = false;
 }
 
 static bool load_pref() {
@@ -241,6 +288,7 @@ bool ble_sync_enabled() {
 }
 
 void ble_sync_set_enabled(bool on) {
+    ble_temp = false;   // an explicit choice in Settings wins
     if (on == ble_on) return;
     save_pref(on);
     if (on) ble_start();
@@ -249,6 +297,12 @@ void ble_sync_set_enabled(bool on) {
 
 void ble_sync_poll() {
     if (!ble_on) return;
+    if (off_at && !x_left && (int32_t)(millis() - off_at) >= 0) {   // sync finished: Bluetooth was only on for it
+        off_at = 0;
+        ble_temp = false;
+        ble_stop();
+        return;
+    }
     if (x_left) {
         if (connected) { xfer_pump(); return; }
         xfer_stop();
@@ -264,6 +318,10 @@ void ble_sync_poll() {
 
     if (line == "GET") {
         send_state();
+        if (sync_wanted) {   // the app is up and listening now, tell it Sync was chosen
+            sync_wanted = false;
+            send_line("{\"ev\":\"sync\"}");
+        }
     } else if (line.startsWith("TIME ")) {
         rtc_set_epoch(strtoul(line.c_str() + 5, nullptr, 10));   // local time, seconds since 1970
         send_line("{\"ok\":true}");

@@ -32,6 +32,10 @@
 #define PIN_MIC_SD     37
 #define PIN_MIC_SCK    45
 #define PIN_MIC_WS     48
+// GPIO48 is also the data pin of the RGB LED on the ESP32-S3-DevKitC-1 (v1.0). The mic clock makes the LED
+// flicker and it lights up when recording stops. 1 = rec_audio.cpp sends the LED a "black" after every recording.
+// Moving PIN_MIC_WS to a free GPIO fixes it for good, then set this to 0.
+#define MIC_WS_SHARES_RGB_LED 1
 
 // ---------- Rotary encoder (not wired yet) ----------
 // Set to 0 to switch the encoder code off completely.

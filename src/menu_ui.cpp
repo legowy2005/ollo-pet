@@ -296,9 +296,14 @@ static void open_custom(const CustomApp &a) {
 
 // ---------- Sync: asks the app to copy the pet's files ----------
 static lv_obj_t *sync_lbl = nullptr;
+static lv_obj_t *sync_bar = nullptr;
 
 void menu_ui_sync_status(const char *text) {
     if (sync_lbl) lv_label_set_text(sync_lbl, text);
+}
+
+void menu_ui_sync_bar(int percent) {
+    if (sync_bar) lv_bar_set_value(sync_bar, constrain(percent, 0, 100), LV_ANIM_OFF);
 }
 
 static void sync_key_ev(lv_event_t *e) {
@@ -321,7 +326,15 @@ static void open_sync() {
     sync_lbl = lv_label_create(scr);
     lv_obj_set_style_text_color(sync_lbl, theme_fg(), 0);
     lv_obj_align(sync_lbl, LV_ALIGN_CENTER, 0, 10);
-    lv_obj_add_event_cb(scr, [](lv_event_t *) { sync_lbl = nullptr; }, LV_EVENT_DELETE, nullptr);
+
+    sync_bar = lv_bar_create(scr);
+    lv_obj_set_size(sync_bar, 220, 10);
+    lv_bar_set_range(sync_bar, 0, 100);
+    lv_bar_set_value(sync_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(sync_bar, theme_box(), 0);
+    lv_obj_set_style_bg_color(sync_bar, lv_color_hex(0x00C8FF), LV_PART_INDICATOR);
+    lv_obj_align(sync_bar, LV_ALIGN_CENTER, 0, 40);
+    lv_obj_add_event_cb(scr, [](lv_event_t *) { sync_lbl = nullptr; sync_bar = nullptr; ble_sync_leave(); }, LV_EVENT_DELETE, nullptr);
 
     lv_obj_add_event_cb(scr, sync_key_ev, LV_EVENT_KEY, nullptr);
     focus_screen(scr);
