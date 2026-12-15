@@ -1,0 +1,290 @@
+diff --git a/src/app_config.cpp b/src/app_config.cpp
+index c425f5a..4e2624a 100644
+--- a/src/app_config.cpp
++++ b/src/app_config.cpp
+@@ -5,7 +5,7 @@ AppConfig g_cfg;
+ static AppConfig tmp;   // scratch copy, static because AppConfig is too big for the task stack
+ 
+ static const char *DEFAULT_JSON =
+-    "{\"menu\":[\"games\",\"hacking\",\"todo\",\"settings\",\"recorder\"],"
++    "{\"menu\":[\"games\",\"hacking\",\"todo\",\"settings\",\"recorder\",\"sync\"],"
+     "\"folders\":{\"games\":[\"clicker\",\"rocket\",\"pong\"],"
+     "\"hacking\":[\"spoofer\",\"wall_sensor\",\"laser_mic\"]}}";
+ 
+@@ -93,6 +93,13 @@ static void load_apps() {
+     }
+ }
+ 
++// layouts saved before Sync existed get it added to the main menu
++static void ensure_sync() {
++    for (int i = 0; i < g_cfg.menu.n; i++)
++        if (!strcmp(g_cfg.menu.id[i], "sync")) return;
++    if (g_cfg.menu.n < CFG_MAX_ITEMS) strlcpy(g_cfg.menu.id[g_cfg.menu.n++], "sync", sizeof(g_cfg.menu.id[0]));
++}
++
+ static bool parse(const char *json, AppConfig &out) {
+     JsonDocument doc;
+     if (deserializeJson(doc, json)) return false;
+@@ -157,6 +164,7 @@ void config_load() {
+         loaded = parse(s.c_str(), g_cfg);
+     }
+     if (!loaded) parse(DEFAULT_JSON, g_cfg);
++    ensure_sync();
+ 
+     if (!storage_ext_ready()) return;
+     if (g_cfg.n_custom > 0) config_save();   // move apps saved by older firmware
+diff --git a/src/ble_sync.cpp b/src/ble_sync.cpp
+index 9f8664a..ec2e9d5 100644
+--- a/src/ble_sync.cpp
++++ b/src/ble_sync.cpp
+@@ -2,6 +2,7 @@
+ #include "app_config.h"
+ #include "menu_ui.h"
+ #include "rtc_soft.h"
++#include "storage.h"
+ #include <Arduino.h>
+ #include <ArduinoJson.h>
+ #include <NimBLEDevice.h>
+@@ -25,7 +26,8 @@ static String pending;     // finished line waiting for loop()
+ static bool have_line = false;
+ 
+ class ServerCb : public NimBLEServerCallbacks {
+-    void onConnect(NimBLEServer *, NimBLEConnInfo &) override {
++    void onConnect(NimBLEServer *server, NimBLEConnInfo &info) override {
++        server->updateConnParams(info.getConnHandle(), 12, 24, 0, 200);   // faster file transfer
+         connected = true;
+         chunk = 20;
+     }
+@@ -88,6 +90,92 @@ static void send_state() {
+     send_line(out);
+ }
+ 
++// ---------- file sync (device -> app) ----------
++static File xf;                  // file being sent
++static uint32_t x_left = 0;
++static uint8_t x_buf[180];
++static size_t x_len = 0;         // bytes read but not accepted by the radio yet
++
++static void xfer_stop() {
++    if (xf) xf.close();
++    x_left = 0;
++    x_len = 0;
++}
++
++// sends a few chunks per loop() so the screen and buttons stay alive
++static void xfer_pump() {
++    for (int i = 0; i < 8 && x_left; i++) {
++        if (!x_len) x_len = xf.read(x_buf, min((uint32_t)chunk, x_left));
++        if (!x_len) { xfer_stop(); return; }          // read error, the app times out
++        if (!tx->notify(x_buf, x_len)) return;        // radio busy, retry next time
++        x_left -= x_len;
++        x_len = 0;
++    }
++    if (!x_left) xfer_stop();
++}
++
++static void list_dir(JsonArray out, fs::FS &fs, const char *vol, const char *dir) {
++    File root = fs.open(dir);
++    if (!root) return;
++    for (File f = root.openNextFile(); f; f = root.openNextFile()) {
++        if (f.isDirectory()) continue;
++        String name = f.name();
++        name = name.substring(name.lastIndexOf('/') + 1);
++        if (name.endsWith(".tmp")) continue;
++        String path = String(dir);
++        if (!path.endsWith("/")) path += "/";
++        path += name;
++        JsonObject o = out.add<JsonObject>();
++        o["v"] = vol;
++        o["p"] = path;
++        o["s"] = f.size();
++    }
++}
++
++static void send_file_list() {
++    if (!storage_ext_ready()) { send_line("{\"ok\":false,\"err\":\"no external flash\"}"); return; }
++    JsonDocument doc;
++    doc["ok"] = true;
++    JsonArray files = doc["files"].to<JsonArray>();
++    list_dir(files, recFS, "rec", "/");
++    list_dir(files, dataFS, "data", "/apps");
++    list_dir(files, dataFS, "data", "/save");
++    list_dir(files, dataFS, "data", "/misc");
++    String out;
++    serializeJson(doc, out);
++    send_line(out);
++}
++
++// "rec /rec_0001_123.wav" or "data /save/pong.bin"
++static void start_file(const String &arg) {
++    xfer_stop();
++    int sp = arg.indexOf(' ');
++    String vol = arg.substring(0, sp), path = arg.substring(sp + 1);
++    if (sp > 0 && storage_ext_ready() && path.startsWith("/") && path.indexOf("..") < 0)
++        xf = (vol == "rec" ? recFS : dataFS).open(path, "r");
++    if (!xf) { send_line("{\"ok\":false,\"err\":\"file not found\"}"); return; }
++    x_left = xf.size();
++    send_line(String("{\"ok\":true,\"size\":") + x_left + "}");   // raw bytes follow
++    if (!x_left) xfer_stop();
++}
++
++// "1 5" = progress, "END 5" = finished, "FAIL"
++static void show_progress(const String &arg) {
++    String s;
++    if (arg.startsWith("END ")) s = arg.substring(4) == "0" ? String("Already up to date") : "Done! " + arg.substring(4) + " files synced";
++    else if (arg == "FAIL") s = "Sync failed";
++    else { s = "Syncing " + arg; s.replace(" ", " / "); s.replace("Syncing / ", "Syncing "); }
++    menu_ui_sync_status(s.c_str());
++    send_line("{\"ok\":true}");
++}
++
++const char *ble_sync_request_files() {
++    if (!ble_on) return "Turn on Bluetooth in Settings";
++    if (!connected) return "Press CONNECT in the app first";
++    send_line("{\"ev\":\"sync\"}");
++    return "Waiting for the app...";
++}
++
+ static bool load_pref() {
+     Preferences p;
+     p.begin("ollo", false);
+@@ -129,6 +217,7 @@ static void ble_start() {
+ }
+ 
+ static void ble_stop() {
++    xfer_stop();
+     NimBLEDevice::deinit(true);       // shuts the radio down completely
+     tx = nullptr;
+     connected = false;
+@@ -160,6 +249,10 @@ void ble_sync_set_enabled(bool on) {
+ 
+ void ble_sync_poll() {
+     if (!ble_on) return;
++    if (x_left) {
++        if (connected) { xfer_pump(); return; }
++        xfer_stop();
++    }
+     String line;
+     {
+         std::lock_guard<std::mutex> lock(mtx);
+@@ -174,6 +267,12 @@ void ble_sync_poll() {
+     } else if (line.startsWith("TIME ")) {
+         rtc_set_epoch(strtoul(line.c_str() + 5, nullptr, 10));   // local time, seconds since 1970
+         send_line("{\"ok\":true}");
++    } else if (line == "LS") {
++        send_file_list();
++    } else if (line.startsWith("PULL ")) {
++        start_file(line.substring(5));
++    } else if (line.startsWith("SYNC ")) {
++        show_progress(line.substring(5));
+     } else if (line.startsWith("{")) {
+         if (config_apply_json(line.c_str())) {
+             menu_ui_reload();
+diff --git a/src/ble_sync.h b/src/ble_sync.h
+index d29fbfc..36a66c5 100644
+--- a/src/ble_sync.h
++++ b/src/ble_sync.h
+@@ -6,7 +6,11 @@
+ //   app -> device   GET\n                       reply: full state
+ //                   TIME <seconds>\n    set the clock (local time, seconds since 1970), reply {"ok":true}
+ //                   {"menu":[..],"folders":{..}}\n   apply + save, reply: full state
+-//   device -> app   {"ok":true,"menu":[..],"folders":{..},"apps":[{id,name,folder}..]}\n
++//                   LS\n                        reply: {"ok":true,"files":[{v,p,s}..]}
++//                   PULL <rec|data> <path>\n    reply: {"ok":true,"size":N}\n then N raw bytes
++//                   SYNC <done> <total> | END <n> | FAIL\n   shown on the Sync screen
++//   device -> app   {"ev":"sync"}\n             Sync was chosen on the device
++//                   {"ok":true,"menu":[..],"folders":{..},"apps":[{id,name,folder}..]}\n
+ //                   {"ok":false,"err":"..."}\n
+ void ble_sync_init();   // starts Bluetooth only if it was left switched on
+ void ble_sync_poll();   // call from loop(): LVGL is not thread-safe, so BLE only queues lines
+@@ -15,3 +19,6 @@ void ble_sync_poll();   // call from loop(): LVGL is not thread-safe, so BLE onl
+ // Off = the radio is fully shut down (cooler, less power).
+ bool ble_sync_enabled();
+ void ble_sync_set_enabled(bool on);
++
++// Ask the connected app to sync files. Returns the text to show on screen.
++const char *ble_sync_request_files();
+diff --git a/src/menu_ui.cpp b/src/menu_ui.cpp
+index dbc461f..fba67e2 100644
+--- a/src/menu_ui.cpp
++++ b/src/menu_ui.cpp
+@@ -3,6 +3,7 @@
+ #include "recorder_ui.h"
+ #include "settings_ui.h"
+ #include "rtc_soft.h"
++#include "ble_sync.h"
+ #include "theme.h"
+ #include <stdio.h>
+ #include <string.h>
+@@ -17,6 +18,7 @@ struct AppInfo { const char *id; const char *name; bool folder; };
+ static const AppInfo kApps[] = {
+     {"games", "Games", true}, {"hacking", "Hacking tools", true}, {"todo", "TO-DO", false},
+     {"settings", "Settings", false}, {"recorder", "Recorder", false},
++    {"sync", "Sync", false},
+     {"clicker", "Clicker", false}, {"rocket", "Rocket", false}, {"pong", "Pong", false},
+     {"spoofer", "spoofer", false}, {"wall_sensor", "wall sensor", false}, {"laser_mic", "laser mic", false},
+ };
+@@ -292,6 +294,41 @@ static void open_custom(const CustomApp &a) {
+     lv_screen_load(scr);
+ }
+ 
++// ---------- Sync: asks the app to copy the pet's files ----------
++static lv_obj_t *sync_lbl = nullptr;
++
++void menu_ui_sync_status(const char *text) {
++    if (sync_lbl) lv_label_set_text(sync_lbl, text);
++}
++
++static void sync_key_ev(lv_event_t *e) {
++    if (lv_event_get_key(e) == LV_KEY_ENTER) go_back();
++}
++
++static void open_sync() {
++    ui_raw_keys = true;
++    lv_obj_t *scr = new_screen();
++
++    lv_obj_t *t = lv_label_create(scr);
++    lv_label_set_text(t, "Sync");
++    lv_obj_set_style_text_font(t, &lv_font_montserrat_20, 0);
++    lv_obj_set_style_text_color(t, theme_fg(), 0);
++    lv_obj_align(t, LV_ALIGN_TOP_LEFT, 12, 8);
++
++    lv_obj_t *back = make_back(scr);
++    lv_obj_set_style_outline_width(back, 2, 0);
++
++    sync_lbl = lv_label_create(scr);
++    lv_obj_set_style_text_color(sync_lbl, theme_fg(), 0);
++    lv_obj_align(sync_lbl, LV_ALIGN_CENTER, 0, 10);
++    lv_obj_add_event_cb(scr, [](lv_event_t *) { sync_lbl = nullptr; }, LV_EVENT_DELETE, nullptr);
++
++    lv_obj_add_event_cb(scr, sync_key_ev, LV_EVENT_KEY, nullptr);
++    focus_screen(scr);
++    lv_screen_load(scr);
++    menu_ui_sync_status(ble_sync_request_files());
++}
++
+ static void open_by_id(const char *id) {
+     const CustomApp *custom = config_custom(id);
+     if (custom) { open_custom(*custom); return; }
+@@ -299,6 +336,7 @@ static void open_by_id(const char *id) {
+     else if (!strcmp(id, "hacking")) open_grid("Hacking tools", g_cfg.hacking);
+     else if (!strcmp(id, "settings")) open_settings();
+     else if (!strcmp(id, "recorder")) open_recorder();
++    else if (!strcmp(id, "sync")) open_sync();
+     else printf("%s not built yet\n", id);
+ }
+ 
+diff --git a/src/menu_ui.h b/src/menu_ui.h
+index 2e04312..943a357 100644
+--- a/src/menu_ui.h
++++ b/src/menu_ui.h
+@@ -15,6 +15,9 @@ void menu_ui_reload();
+ // Recolour the main menu after the theme changed.
+ void menu_ui_apply_theme();
+ 
++// Text on the Sync screen (ignored if it is not open).
++void menu_ui_sync_status(const char *text);
++
+ // App catalog (every app the firmware knows about). Used by ble_sync.
+ int menu_ui_app_count();
+ const char *menu_ui_app_id(int i);

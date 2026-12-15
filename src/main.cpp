@@ -85,14 +85,17 @@ static uint32_t keyq[QSIZE];
 static int q_head = 0, q_tail = 0;
 static bool key_down_sent = false;
 
+static portMUX_TYPE q_mux = portMUX_INITIALIZER_UNLOCKED;   // buttons push from their own task
 static void q_push(uint32_t k) {
     // menu, app grids and settings read raw directions; the recorder uses focus keys
     if (!ui_raw_keys) {
     if (k == LV_KEY_UP || k == LV_KEY_LEFT) k = LV_KEY_PREV;
     else if (k == LV_KEY_DOWN || k == LV_KEY_RIGHT) k = LV_KEY_NEXT;
     } 
+    portENTER_CRITICAL(&q_mux);
     int next = (q_tail + 1) % QSIZE;
     if (next != q_head) { keyq[q_tail] = k; q_tail = next; }
+    portEXIT_CRITICAL(&q_mux);
 }
 
 static void poll_serial() {
@@ -139,10 +142,6 @@ static Btn btns[] = {
     { PIN_BTN2, LV_KEY_LEFT,  true, true, 0 },
 };
 
-static void buttons_init() {
-    for (auto &b : btns) pinMode(b.pin, INPUT_PULLUP);
-}
-
 static void poll_buttons() {
     uint32_t now = millis();
     for (auto &b : btns) {
@@ -167,6 +166,16 @@ static void poll_buttons() {
             q_push(b.key);
         }
     }
+}
+
+// Own task, so presses are still caught while the main loop is busy writing audio.
+static void button_task(void *) {
+    for (;;) { poll_buttons(); vTaskDelay(pdMS_TO_TICKS(5)); }
+}
+
+static void buttons_init() {
+    for (auto &b : btns) pinMode(b.pin, INPUT_PULLUP);
+    xTaskCreatePinnedToCore(button_task, "buttons", 3072, nullptr, 3, nullptr, 1);
 }
 
 #if ENCODER_ENABLED
@@ -257,7 +266,6 @@ void setup() {
 
 void loop() {
     poll_serial();   // keyboard (kept as a backup)
-    poll_buttons();
     poll_encoder();
     ble_sync_poll();
     rec_poll();

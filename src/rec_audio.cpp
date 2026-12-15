@@ -74,7 +74,7 @@ void rec_poll() {
     if (!active) return;
     static int32_t in[512];
     static int16_t out[512];
-    for (int round = 0; round < 16; round++) {
+    for (int round = 0; round < 4; round++) {
         size_t got = 0;
         i2s_read(MIC_PORT, in, sizeof(in), &got, 0);
         int n = got / sizeof(int32_t);

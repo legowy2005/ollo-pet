@@ -1,0 +1,71 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index 1555095..18f3cb2 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -85,14 +85,17 @@ static uint32_t keyq[QSIZE];
+ static int q_head = 0, q_tail = 0;
+ static bool key_down_sent = false;
+ 
++static portMUX_TYPE q_mux = portMUX_INITIALIZER_UNLOCKED;   // buttons push from their own task
+ static void q_push(uint32_t k) {
+     // menu, app grids and settings read raw directions; the recorder uses focus keys
+     if (!ui_raw_keys) {
+     if (k == LV_KEY_UP || k == LV_KEY_LEFT) k = LV_KEY_PREV;
+     else if (k == LV_KEY_DOWN || k == LV_KEY_RIGHT) k = LV_KEY_NEXT;
+     } 
++    portENTER_CRITICAL(&q_mux);
+     int next = (q_tail + 1) % QSIZE;
+     if (next != q_head) { keyq[q_tail] = k; q_tail = next; }
++    portEXIT_CRITICAL(&q_mux);
+ }
+ 
+ static void poll_serial() {
+@@ -139,10 +142,6 @@ static Btn btns[] = {
+     { PIN_BTN2, LV_KEY_LEFT,  true, true, 0 },
+ };
+ 
+-static void buttons_init() {
+-    for (auto &b : btns) pinMode(b.pin, INPUT_PULLUP);
+-}
+-
+ static void poll_buttons() {
+     uint32_t now = millis();
+     for (auto &b : btns) {
+@@ -169,6 +168,16 @@ static void poll_buttons() {
+     }
+ }
+ 
++// Own task, so presses are still caught while the main loop is busy writing audio.
++static void button_task(void *) {
++    for (;;) { poll_buttons(); vTaskDelay(pdMS_TO_TICKS(5)); }
++}
++
++static void buttons_init() {
++    for (auto &b : btns) pinMode(b.pin, INPUT_PULLUP);
++    xTaskCreatePinnedToCore(button_task, "buttons", 3072, nullptr, 3, nullptr, 1);
++}
++
+ #if ENCODER_ENABLED
+ static volatile int8_t enc_acc = 0;           // accumulated quadrature steps
+ static volatile int8_t enc_clicks = 0;        // finished clicks waiting to be read
+@@ -256,7 +265,6 @@ void setup() {
+ 
+ void loop() {
+     poll_serial();   // keyboard (kept as a backup)
+-    poll_buttons();
+     poll_encoder();
+     ble_sync_poll();
+     rec_poll();
+diff --git a/src/rec_audio.cpp b/src/rec_audio.cpp
+index f336782..3ffbcd4 100644
+--- a/src/rec_audio.cpp
++++ b/src/rec_audio.cpp
+@@ -74,7 +74,7 @@ void rec_poll() {
+     if (!active) return;
+     static int32_t in[512];
+     static int16_t out[512];
+-    for (int round = 0; round < 16; round++) {
++    for (int round = 0; round < 4; round++) {
+         size_t got = 0;
+         i2s_read(MIC_PORT, in, sizeof(in), &got, 0);
+         int n = got / sizeof(int32_t);
